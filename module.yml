@@ -1,0 +1,12 @@
+# Шаблон манифеста отдельного leaf-репозитория FAH.
+# Скопируйте в новый репозиторий и замените значения на контракт своего модуля.
+name: hello-export
+kind: workflow
+entrypoint: hello_export.events:consume
+subscribe:
+  - publish_dispatched
+publish:
+  - export_completed
+required_secrets: []
+healthcheck: hello_export.events:healthcheck
+enabled: false
