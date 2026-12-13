@@ -14,6 +14,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+# Workflow запускает этот файл как script, поэтому корень репозитория добавляем явно.
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fah_connection.bus import EventBus  # noqa: E402
+from fah_connection.event_store import EventStoreError, EventValidationError  # noqa: E402
 
 API = "https://api.telegram.org"
 TIMEOUT = 15
@@ -83,27 +92,43 @@ def format_event(event: dict) -> str:
     return "\n".join(parts)[:MAX_TEXT_LENGTH]
 
 
-def main(argv: list[str] | None = None) -> int:
+def healthcheck() -> bool:
+    """Локальный health-check без сети: секреты и Telegram не требуются."""
+
+    return callable(send_message) and MAX_TEXT_LENGTH > 0
+
+
+def deliver_event(event: dict) -> bool:
+    """Consumer сохранённого события; отсутствие секретов и сбой API fail-soft."""
+
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         print("[telegram] TELEGRAM_BOT_TOKEN/CHAT_ID не заданы — skip", file=sys.stderr)
-        return 0  # fail-soft: коннектор не должен ронять цикл
+        return False
+    ok = send_with_retry(token, chat_id, format_event(event))
+    print(f"[telegram] {'delivered' if ok else 'skipped'}", file=sys.stderr)
+    return ok
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Существующая точка repository_dispatch: append до любых consumers."""
+
     raw = os.environ.get("EVENT_JSON", "").strip()
     if not raw:
-        print("[telegram] EVENT_JSON пуст — skip", file=sys.stderr)
+        print("[event-store] EVENT_JSON пуст — skip", file=sys.stderr)
         return 0
     try:
-        event = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        print(f"[telegram] invalid EVENT_JSON: {exc} — skip", file=sys.stderr)
+        result = EventBus().publish_json(raw)
+    except EventValidationError as exc:
+        print(f"[event-store] {exc} — skip", file=sys.stderr)
         return 0
-    if not isinstance(event, dict):
-        print("[telegram] EVENT_JSON должен быть JSON-объектом — skip", file=sys.stderr)
+    except (EventStoreError, OSError):
+        print("[event-store] unavailable — skip", file=sys.stderr)
         return 0
-    text = format_event(event)
-    ok = send_with_retry(token, chat_id, text)
-    print(f"[telegram] {'delivered' if ok else 'skipped'}", file=sys.stderr)
+    print(f"[event-store] {'appended' if result.append.appended else 'duplicate'}", file=sys.stderr)
+    for module in result.modules:
+        print(f"[{module.module}] {module.status}", file=sys.stderr)
     return 0
 
 
