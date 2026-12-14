@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
+
+# Поля, из которых выводится канонический id события без id/run_id.
+_IDENTITY_FIELDS = ("type", "title", "detail", "url", "source")
+# Секреты в свободном тексте: значения известных секретов и типовые паттерны.
+_SECRET_QUERY = re.compile(
+    r"(?i)([?&](?:api_?key|token|access_token|secret|password|key)=)[^&#\s]+"
+)
+_BEARER = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STORE_PATH = ROOT / "data" / "events.jsonl"
@@ -64,11 +74,50 @@ def _optional_identifier(payload: Mapping[str, Any], field: str) -> str | None:
     return normalized
 
 
+def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
+    """Удалить известные значения секретов и типовые токены из текста."""
+    text = str(value)
+    for secret in sorted({str(item) for item in secret_values if str(item)}, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    text = _SECRET_QUERY.sub(r"\1***", text)
+    return _BEARER.sub(r"\1***", text)
+
+
+def _redact(value: Any, secret_values: Iterable[str]) -> Any:
+    if isinstance(value, str):
+        return redact_text(value, secret_values)
+    if isinstance(value, list):
+        return [_redact(item, secret_values) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _redact(item, secret_values) for key, item in value.items()}
+    return value
+
+
+def _event_id(event: Mapping[str, Any]) -> str:
+    """Канонический id события (как в core event_store._event_id).
+
+    run_id -> ``run:<run_id>:<type>``; иначе sha256 канонического JSON от
+    type/title/detail/url/source (received_at не входит) для дедупа повторов.
+    """
+
+    run_id = str(event.get("run_id") or "").strip()
+    if run_id:
+        return f"run:{run_id}:{event.get('type', '')}"
+    canonical = json.dumps(
+        {key: event.get(key) for key in _IDENTITY_FIELDS},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def normalize_event(
     payload: Mapping[str, Any],
     *,
     source: str = "repository_dispatch",
     received_at: str | None = None,
+    secret_values: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Возвращает только разрешённые поля; лишний payload не попадает в JSONL."""
 
@@ -87,11 +136,16 @@ def normalize_event(
         value = _optional_identifier(payload, field)
         if value is not None:
             event[field] = value
+    # Секреты вычищаются до вывода id: в store/export не остаётся их значений.
+    event = _redact(event, secret_values)
+    # Если продюсер не прислал идентификатор, выводим канонический id сами:
+    # повтор того же события (без id/run_id) дедуплицируется в store.
+    event["id"] = str(event.get("id") or _event_id(event))
     return event
 
 
 def event_identity(event: Mapping[str, Any]) -> tuple[str, str] | None:
-    """Канонический event id: id, либо run_id, если id не передан."""
+    """Канонический event id: id, либо run_id (совместимость со старым store)."""
 
     if event.get("id") not in (None, ""):
         return ("id", str(event["id"]))
@@ -133,9 +187,15 @@ class EventStore:
         *,
         source: str = "repository_dispatch",
         received_at: str | None = None,
+        secret_values: Iterable[str] = (),
     ) -> AppendResult:
         # Валидация выполняется до создания файла: invalid payload его не меняет.
-        event = normalize_event(payload, source=source, received_at=received_at)
+        event = normalize_event(
+            payload,
+            source=source,
+            received_at=received_at,
+            secret_values=secret_values,
+        )
         identity = event_identity(event)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a+", encoding="utf-8") as handle:
@@ -158,8 +218,11 @@ def append_event(
     *,
     path: str | os.PathLike[str] | None = None,
     source: str = "repository_dispatch",
+    secret_values: Iterable[str] = (),
 ) -> AppendResult:
-    return EventStore(path).append(payload, source=source)
+    return EventStore(path).append(
+        payload, source=source, secret_values=secret_values
+    )
 
 
 def read_events(path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:

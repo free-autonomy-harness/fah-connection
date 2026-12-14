@@ -1,0 +1,17 @@
+# Модуль telegram (connector): доставка событий шины в чат.
+name: telegram
+kind: connector
+entrypoint: send.py
+enabled: true
+subscribe:
+  - daily_digest
+  - agent_failed
+  - publish_dispatched
+  - export_completed
+publish: []
+required_secrets:
+  - TELEGRAM_BOT_TOKEN
+  - TELEGRAM_CHAT_ID
+healthcheck:
+  type: command
+  argv: [python3, send.py, --healthcheck]

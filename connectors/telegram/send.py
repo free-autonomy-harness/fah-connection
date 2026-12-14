@@ -98,6 +98,24 @@ def healthcheck() -> bool:
     return callable(send_message) and MAX_TEXT_LENGTH > 0
 
 
+EXIT_SKIPPED = 3
+
+
+def read_stdin_event() -> dict | None:
+    """Событие от шины (JSON в stdin); в терминале/пустом stdin — None."""
+
+    stream = sys.stdin
+    if stream is None or stream.isatty():
+        return None
+    raw = stream.read().strip()
+    if not raw:
+        return None
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("event must be a JSON object")
+    return event
+
+
 def deliver_event(event: dict) -> bool:
     """Consumer сохранённого события; отсутствие секретов и сбой API fail-soft."""
 
@@ -112,24 +130,38 @@ def deliver_event(event: dict) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Существующая точка repository_dispatch: append до любых consumers."""
+    """Две роли: top-level repository_dispatch и модуль-подписчик шины."""
 
+    args = sys.argv[1:] if argv is None else argv
+    if "--healthcheck" in args:
+        return 0 if healthcheck() else 1
     raw = os.environ.get("EVENT_JSON", "").strip()
-    if not raw:
-        print("[event-store] EVENT_JSON пуст — skip", file=sys.stderr)
+    if raw:
+        # Существующая точка repository_dispatch: append до любых consumers.
+        try:
+            result = EventBus().publish_json(raw)
+        except EventValidationError as exc:
+            print(f"[event-store] {exc} — skip", file=sys.stderr)
+            return 0
+        except (EventStoreError, OSError):
+            print("[event-store] unavailable — skip", file=sys.stderr)
+            return 0
+        print(
+            f"[event-store] {'appended' if result.append.appended else 'duplicate'}",
+            file=sys.stderr,
+        )
+        for module in result.modules:
+            print(f"[{module.module}] {module.status}", file=sys.stderr)
         return 0
     try:
-        result = EventBus().publish_json(raw)
-    except EventValidationError as exc:
-        print(f"[event-store] {exc} — skip", file=sys.stderr)
+        event = read_stdin_event()
+    except (json.JSONDecodeError, ValueError) as exc:
+        print(f"[telegram] invalid event: {exc} — skip", file=sys.stderr)
+        return 2
+    if event is None:
+        print("[telegram] EVENT_JSON/stdin пуст — skip", file=sys.stderr)
         return 0
-    except (EventStoreError, OSError):
-        print("[event-store] unavailable — skip", file=sys.stderr)
-        return 0
-    print(f"[event-store] {'appended' if result.append.appended else 'duplicate'}", file=sys.stderr)
-    for module in result.modules:
-        print(f"[{module.module}] {module.status}", file=sys.stderr)
-    return 0
+    return 0 if deliver_event(event) else EXIT_SKIPPED
 
 
 if __name__ == "__main__":

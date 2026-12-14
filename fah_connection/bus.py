@@ -56,14 +56,38 @@ class EventBus:
                     return event
         raise EventStoreError("appended event cannot be read back")
 
+    def _load_registry(self) -> ModuleRegistry | None:
+        if self.registry is not None:
+            return self.registry
+        try:
+            self.registry = ModuleRegistry.load(self.registry_path)
+        except (OSError, RegistryValidationError):
+            return None
+        return self.registry
+
+    @staticmethod
+    def _secret_values(registry: ModuleRegistry | None) -> tuple[str, ...]:
+        """Значения required_secrets из окружения шины: для redaction в store."""
+
+        if registry is None:
+            return ()
+        values: list[str] = []
+        for entry in registry.entries:
+            for name in entry.module.required_secrets:
+                value = os.environ.get(name, "")
+                if value.strip():
+                    values.append(value)
+        return tuple(values)
+
     def publish(self, payload: Mapping[str, Any]) -> PublishResult:
-        append = self.store.append(payload)
+        # Реестр читается до append только чтобы знать имена секретов для
+        # redaction; запись в store всё равно выполняется до вызова модулей.
+        registry = self._load_registry()
+        append = self.store.append(payload, secret_values=self._secret_values(registry))
         if not append.appended:
             return PublishResult(append, ())
         stored = self._stored_event(append.event)
-        try:
-            registry = self.registry or ModuleRegistry.load(self.registry_path)
-        except (OSError, RegistryValidationError):
+        if registry is None:
             # Append уже завершён: сломанный реестр не откатывает и не блокирует событие.
             return PublishResult(append, (ModuleResult("registry", "invalid"),))
         try:

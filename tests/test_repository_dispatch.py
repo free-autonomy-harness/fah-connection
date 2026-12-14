@@ -1,9 +1,8 @@
-"""Интеграционная проверка repository_dispatch → event-store → consumers.
+"""Интеграционная проверка repository_dispatch → event-store → modules.
 
-Тест использует тот же EVENT_JSON и entrypoint, что и workflow
-`integrations / telegram`, но перенаправляет store/registry во временный каталог.
+Использует ту же точку входа ``connectors.telegram.send.main`` с EVENT_JSON,
+что и workflow, но подменяет реестр на временный модуль-эхо.
 """
-
 from __future__ import annotations
 
 import io
@@ -22,9 +21,54 @@ sys.path.insert(0, str(ROOT))
 from connectors.telegram import send  # noqa: E402
 from fah_connection.event_store import EventStore  # noqa: E402
 
+from support import registry_entry, write_module, write_registry  # noqa: E402
+
+ECHO_SCRIPT = """\
+import json
+import sys
+
+if "--healthcheck" in sys.argv[1:]:
+    raise SystemExit(0)
+event = json.load(sys.stdin)
+print(f"echo:{event.get('title')}")
+with open("echo.jsonl", "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(event, ensure_ascii=False) + "\\n")
+"""
+
 
 class RepositoryDispatchIntegrationTest(unittest.TestCase):
-    def test_daily_publish_event_is_stored_then_console_and_telegram_consume_it(self) -> None:
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tempdir.name)
+        self.store_path = self.base / "events.jsonl"
+        self.module_dir = write_module(
+            self.base, "echo", ECHO_SCRIPT, subscribe=("publish_dispatched",)
+        )
+        self.registry_path = write_registry(self.base, [registry_entry("echo")])
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def run_dispatch(self, payload: dict[str, object]) -> tuple[str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        environment = {
+            "EVENT_JSON": json.dumps(payload),
+            "FAH_EVENT_STORE": str(self.store_path),
+            "FAH_MODULES": str(self.registry_path),
+        }
+        with mock.patch.dict(os.environ, environment, clear=False), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(send.main(), 0)
+        return stdout.getvalue(), stderr.getvalue()
+
+    def echoed(self) -> list[dict]:
+        path = self.module_dir / "echo.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_daily_publish_event_is_stored_then_module_consumes_it(self) -> None:
         payload = {
             "type": "publish_dispatched",
             "title": "[fain] #43",
@@ -35,53 +79,9 @@ class RepositoryDispatchIntegrationTest(unittest.TestCase):
             "source": "publish",
             "unexpected_secret": "must-not-be-stored",
         }
-        with tempfile.TemporaryDirectory() as directory:
-            store_path = Path(directory) / "events.jsonl"
-            registry_path = Path(directory) / "modules.json"
-            registry_path.write_text(
-                json.dumps({
-                    "version": 1,
-                    "modules": [
-                        {
-                            "name": "console",
-                            "kind": "ui",
-                            "entrypoint": "fah_connection.console:consume",
-                            "subscribe": ["*"],
-                            "publish": [],
-                            "required_secrets": [],
-                            "healthcheck": "fah_connection.console:healthcheck",
-                            "enabled": True,
-                        },
-                        {
-                            "name": "telegram",
-                            "kind": "connector",
-                            "entrypoint": "connectors.telegram.send:deliver_event",
-                            "subscribe": ["*"],
-                            "publish": [],
-                            "required_secrets": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
-                            "healthcheck": "connectors.telegram.send:healthcheck",
-                            "enabled": True,
-                        },
-                    ],
-                }),
-                encoding="utf-8",
-            )
-            delivered: list[dict[str, object]] = []
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            environment = {
-                "TELEGRAM_BOT_TOKEN": "unit-test-token",
-                "TELEGRAM_CHAT_ID": "unit-test-chat",
-                "EVENT_JSON": json.dumps(payload),
-                "FAH_EVENT_STORE": str(store_path),
-                "FAH_MODULES": str(registry_path),
-            }
-            with mock.patch.dict(os.environ, environment, clear=False), \
-                 mock.patch.object(send, "deliver_event", side_effect=delivered.append), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(send.main(), 0)
-            stored = EventStore(store_path).read_events()
-            content = store_path.read_text(encoding="utf-8")
+        stdout, stderr = self.run_dispatch(payload)
+        stored = EventStore(self.store_path).read_events()
+        content = self.store_path.read_text(encoding="utf-8")
 
         self.assertEqual(len(stored), 1)
         self.assertEqual(
@@ -97,56 +97,23 @@ class RepositoryDispatchIntegrationTest(unittest.TestCase):
                 "run_id": "run-43",
             },
         )
-        self.assertEqual(len(delivered), 1)
-        self.assertEqual(delivered[0], stored[0])
-        self.assertIn("[publish_dispatched] [fain] #43", stdout.getvalue())
+        self.assertEqual(self.echoed(), stored)
+        self.assertIn("echo:[fain] #43", stdout)
+        self.assertIn("appended", stderr)
         self.assertNotIn("must-not-be-stored", content)
-        self.assertNotIn("unit-test-token", content)
-        self.assertNotIn("unit-test-token", stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn("must-not-be-stored", stdout + stderr)
 
     def test_duplicate_repository_dispatch_does_not_duplicate_store_or_delivery(self) -> None:
         payload = {
-            "type": "daily_digest",
-            "title": "FAH daily",
-            "id": "daily-1",
-            "source": "daily",
+            "type": "publish_dispatched",
+            "title": "[fain] #43",
+            "id": "publish-43",
+            "source": "publish",
         }
-        with tempfile.TemporaryDirectory() as directory:
-            store_path = Path(directory) / "events.jsonl"
-            registry_path = Path(directory) / "modules.json"
-            registry_path.write_text(
-                json.dumps({
-                    "version": 1,
-                    "modules": [{
-                        "name": "telegram",
-                        "kind": "connector",
-                        "entrypoint": "connectors.telegram.send:deliver_event",
-                        "subscribe": ["*"],
-                        "publish": [],
-                        "required_secrets": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
-                        "healthcheck": "connectors.telegram.send:healthcheck",
-                        "enabled": True,
-                    }],
-                }),
-                encoding="utf-8",
-            )
-            delivered = mock.Mock(return_value=True)
-            environment = {
-                "TELEGRAM_BOT_TOKEN": "unit-test-token",
-                "TELEGRAM_CHAT_ID": "unit-test-chat",
-                "EVENT_JSON": json.dumps(payload),
-                "FAH_EVENT_STORE": str(store_path),
-                "FAH_MODULES": str(registry_path),
-            }
-            with mock.patch.dict(os.environ, environment, clear=False), \
-                 mock.patch.object(send, "deliver_event", delivered), \
-                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                self.assertEqual(send.main(), 0)
-                self.assertEqual(send.main(), 0)
-            stored = EventStore(store_path).read_events()
-
-        delivered.assert_called_once()
-        self.assertEqual(len(stored), 1)
+        self.run_dispatch(payload)
+        self.run_dispatch(payload)
+        self.assertEqual(len(EventStore(self.store_path).read_events()), 1)
+        self.assertEqual(len(self.echoed()), 1)
 
 
 if __name__ == "__main__":

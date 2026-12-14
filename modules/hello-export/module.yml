@@ -1,0 +1,19 @@
+# Эталонный модуль hello-export, вендоренный в fah-connection на фиксированном
+# SHA (загрузчика repo@sha ещё нет). entrypoint относителен каталогу модуля.
+name: hello-export
+kind: workflow
+entrypoint: hello_export/events.py
+enabled: true
+subscribe:
+  - daily_digest
+  - agent_failed
+  - publish_dispatched
+publish:
+  - export_completed
+required_secrets:
+  # Не секрет, а обязательная переменная конфигурации модуля: путь jsonl-экспорта.
+  # Контракт ядра передаёт модулю только имена из required_secrets.
+  - FAH_HELLO_EXPORT_OUT
+healthcheck:
+  type: command
+  argv: [python3, hello_export/events.py, --healthcheck]

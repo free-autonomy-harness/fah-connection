@@ -1,8 +1,31 @@
-# harness-integrations
+# fah-connection
 
-Интеграционный лист FAH: event-store, реестр модулей и downstream-коннекторы.
-Основная точка входа события — `connectors/telegram/send.py`; она вызывается
-workflow, который принимает `repository_dispatch` типа `harness-event`.
+Шина модулей FAH: event-store, канонический реестр модулей, console-view и
+downstream-коннекторы. Точка входа события из базы и модулей —
+`connectors/telegram/send.py`: workflow принимает `repository_dispatch` типа
+`harness-event`, сначала пишет событие в `data/events.jsonl`, затем запускает
+подписчиков из `modules.json`.
+
+## Раскладка
+
+```
+modules.json                     # канонический реестр {version, modules: [...]}
+module.yml                       # манифест модуля console (рядом с реестром)
+connectors/telegram/
+  module.yml                     # манифест модуля telegram
+  send.py                        # top-level dispatch + consumer
+modules/hello-export/
+  module.yml                     # манифест эталонного модуля
+  hello_export/events.py         # consume/healthcheck/main
+fah_connection/
+  bus.py                         # store-first publish + dispatch
+  event_store.py                 # нормализация, канонический id, JSONL append
+  manifest.py                    # строгая валидация module.yml
+  modules.py                     # валидация modules.json + изоляция модулей
+  executor.py                    # subprocess, таймаут, минимальный env
+  console.py                     # console-consumer и UI-view реестра
+data/events.jsonl                # event-store (append-only JSONL)
+```
 
 ## Контракт события
 
@@ -11,8 +34,7 @@ workflow, который принимает `repository_dispatch` типа `harn
 - `type` — обязательный тип события, например `daily_digest` или
   `publish_dispatched`;
 - `title` — обязательный короткий заголовок;
-- `detail` — необязательное описание (в хранилище сохраняется как пустая строка,
-  если не передано);
+- `detail` — необязательное описание (в хранилище сохраняется как пустая строка);
 - `url` — необязательная ссылка (аналогично `detail`);
 - `id` — необязательный идентификатор события;
 - `run_id` — необязательный идентификатор запуска;
@@ -35,13 +57,7 @@ workflow, который принимает `repository_dispatch` типа `harn
 }
 ```
 
-Событие из daily/publish использует тот же контракт и попадает в тот же
-event-store. Событие с уже сохранённым `id` считается дубликатом и не
-добавляется второй раз. Если `id` отсутствует, для дедупликации используется
-`run_id`. Событие без обоих идентификаторов сохраняется, но не может быть
-дедуплицировано.
-
-### Event-store
+## Event-store и канонический id
 
 `fah_connection.event_store.EventStore` валидирует payload и сохраняет только
 разрешённые поля в `data/events.jsonl`. Каждая строка файла — отдельный JSON
@@ -60,99 +76,161 @@ event-store. Событие с уже сохранённым `id` считает
 }
 ```
 
-Запись атомарно защищена lock-файлом: чтение существующих событий, проверка
-идентификатора и append выполняются под одной блокировкой. Некорректный
-payload не изменяет store. Лишние поля payload и значения секретов в JSONL
-не сохраняются.
+Идентификатор события канонический (как `event_store._event_id` в core):
+
+- `id` из payload, если передан;
+- иначе `run:<run_id>:<type>`, если передан `run_id`;
+- иначе `sha256:<hex>` от канонического JSON
+  `{type, title, detail, url, source}` (`received_at` не входит).
+
+Поэтому повтор события без `id`/`run_id` дедуплицируется: тот же контент даёт
+тот же `sha256`, а разные события — разный. Запись атомарно защищена
+lock-файлом: чтение, проверка идентификатора и append выполняются под одной
+блокировкой. Некорректный payload не изменяет store; лишние поля и значения
+секретов в JSONL не сохраняются.
 
 Шина работает в порядке store-first: `EventBus.publish()` сначала завершает
 append, затем читает сохранённый объект обратно и только после этого передаёт
 его подписчикам. Ошибка одного модуля не откатывает запись и не мешает
 следующим модулям. Console и Telegram являются только потребителями store.
 
-Путь к хранилищу можно переопределить переменной окружения `FAH_EVENT_STORE`,
-путь к реестру — `FAH_MODULES`; это же используют тесты. Обратите внимание:
-workflow `integrations / telegram` запущен с `permissions: contents: read`,
-поэтому append внутри GitHub Actions живёт только на runner и не коммитится
-обратно в репозиторий. Постоянное хранение событий из CI требует либо
-`contents: write` + шага commit, либо внешнего хранилища; изменение workflow
-здесь намеренно не делается — это решение владельца репозитория. Локально и в
-долгоживущем runner файл `data/events.jsonl` сохраняется как обычно.
+Путь к хранилищу переопределяется переменной `FAH_EVENT_STORE`, путь к
+реестру — `FAH_MODULES`. Workflow `integrations / telegram` запущен с
+`permissions: contents: read`, поэтому append внутри GitHub Actions живёт
+только на runner и не коммитится обратно; публикация durable store остаётся
+follow-up (нужен `contents: write` + commit или внешнее хранилище).
 
 ## Реестр модулей
 
-`modules.json` имеет версию `1` и список модулей. Каждая запись обязана
-содержать ровно следующие поля:
+Канонический формат реестра повторяет строгий контракт ядра
+(`scripts/module_manifest.py`):
 
-- `name` — уникальное имя в lowercase DNS-style;
-- `kind` — `connector`, `ui` или `workflow`;
-- `entrypoint` — Python `package.module:function`;
-- `subscribe` — список типов событий (`*` означает все события);
-- `publish` — список типов событий, которые модуль публикует;
-- `required_secrets` — только имена переменных окружения, без значений;
-- `healthcheck` — Python `package.module:function`;
-- `enabled` — boolean.
+```json
+{
+  "version": 1,
+  "modules": [
+    {
+      "name": "hello-export",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "modules/hello-export/module.yml",
+      "enabled": true
+    }
+  ]
+}
+```
 
-Проверить реестр и выполнить health-check:
+- `version` — целое `1`;
+- `modules` — список записей, у каждой только `name`, `repo`, `manifest`,
+  `enabled`;
+- `manifest` — безопасный относительный путь к `module.yml` **внутри каталога
+  реестра** (по умолчанию `module.yml`); манифест обязан существовать, а его
+  `name` совпадать с именем записи;
+- `enabled` — bool, по умолчанию `true`. Модуль исполняется, только если
+  включён и в реестре, и в манифесте (fail-closed).
+
+Неизвестные ключи, дубликаты `name`/`manifest`, несуществующие манифесты,
+выход за каталог реестра и невалидный JSON (включая дубликаты JSON-ключей) —
+ошибка. Одно задокументированное отличие от core-валидатора: несколько
+модулей могут быть вендорены в один репозиторий шины, поэтому `repo` не
+обязан быть уникальным (уникальны `name` и `manifest`).
+
+### module.yml
+
+Манифест модуля валидируется `fah_connection/manifest.py` по тому же
+контракту ядра, что и `scripts/module_manifest.py` в core:
+
+- обязательные `name`, `kind` (`connector`/`ui`/`workflow`), `entrypoint`,
+  `healthcheck`; опциональные `enabled`, `subscribe`, `publish`,
+  `required_secrets`;
+- `entrypoint` — относительный posix-путь к существующему файлу **внутри
+  каталога манифеста** (абсолютные пути, `..`, `./`-префикс, `\` и symlink за
+  корень запрещены);
+- `subscribe` — имена событий, разрешён хвостовой wildcard `telegram.*`;
+  `publish` — только точные имена. Контракт ядра не допускает `subscribe:
+  ["*"]`: новый тип события добавляется в `subscribe` манифестов
+  console/telegram (или покрывается хвостовым wildcard, если у события есть
+  namespace);
+- `required_secrets` — только ИМЕНА переменных `[A-Z][A-Z0-9_]*`, без значений;
+- `healthcheck` — `command` (shell-строка без `$`/backtick/переводов строк или
+  `argv`), `http` (`url`, `expect_status`, `timeout_seconds`) или `tcp`
+  (`host`, `port`, `timeout_seconds`).
+
+Проверка и нормализованный вывод:
 
 ```bash
+python3 -m fah_connection.manifest modules/hello-export/module.yml --json
+python3 -m fah_connection.modules --registry modules.json
 python3 -m fah_connection.modules --registry modules.json --health
 ```
 
-Модуль с `enabled: false` не вызывается и не проверяется, но не мешает append
-события и работе остальных модулей. Если secret не задан или health-check
-модуля падает, этот модуль пропускается, а остальные продолжают работать.
+## Исполнение модулей (изоляция)
 
-## Подключение leaf-репозитория
+Модуль не импортируется в процесс шины. Каждый entrypoint и healthcheck
+запускается отдельным процессом (`fah_connection/executor.py`):
 
-`module.yml` — готовый шаблон манифеста нового leaf-модуля. Он не содержит
-значений секретов и может быть скопирован в отдельный репозиторий:
+- `cwd` — каталог модуля (каталог его `module.yml`);
+- таймаут: 30 с на entrypoint, 5 с на healthcheck (http/tcp — из манифеста);
+- окружение процесса: только `PATH`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR`,
+  `PYTHONPATH` (каталог модуля + корень шины) и значения
+  `required_secrets` этого модуля из окружения шины. Весь остальной environ
+  родителя (токены других модулей, `EVENT_JSON`, пути store) не передаётся;
+- healthcheck не получает `required_secrets` вообще;
+- событие передаётся в stdin как JSON сохранённого события, а не сырого payload;
+- коды выхода entrypoint: `0` — delivered, `3` — skipped (`consume` вернул
+  `False`), остальные — error; таймаут — `timeout`;
+- stdout/stderr модуля ретранслируются с маскировкой значений его секретов;
+  текст ошибок не логируется;
+- падение, таймаут или нездоровый healthcheck модуля дают статус в результате
+  и не прерывают остальных. Ошибка самого реестра не откатывает append.
 
-1. `manage/repo-new` создаёт leaf-репозиторий и копирует в него
-   `module.yml` как отправную точку.
-2. Leaf реализует `entrypoint` и `healthcheck`, объявленные в манифесте, и
-   публикует события из контракта выше.
-3. PR в `harness-integrations` добавляет или обновляет запись в
-   `modules.json`. Core не меняется: ядро читает реестр и вызывает модули по
-   их entrypoint.
-4. После merge запускается health-check. До успешной проверки новый модуль
-   можно оставить с `enabled: false`.
+## hello-export
 
-Проверить шаблон и получить готовую запись реестра:
+Эталонный модуль E2E-1 (`modules/hello-export/`): вендорен в шину на
+фиксированном SHA, пока нет загрузчика `repo@sha`.
+
+- `hello_export/events.py`: `consume(event) -> bool` дописывает событие
+  строкой JSONL в `FAH_HELLO_EXPORT_OUT` (или `data/hello-export.jsonl`) и
+  возвращает `False` при ошибке записи; `healthcheck() -> bool` проверяет
+  каталог экспорта; `main()` читает событие из stdin.
+- `FAH_HELLO_EXPORT_OUT` объявлен в `required_secrets` манифеста: это не
+  секрет, а обязательная переменная конфигурации, и контракт ядра передаёт
+  модулю окружение только через имена `required_secrets`.
+
+## Console-view
+
+`fah_connection/console.py` генерирует массив карточек для UI из реестра:
 
 ```bash
-python3 -m fah_connection.manifest module.yml --json
+python3 -m fah_connection.console --view --registry modules.json
 ```
 
-Примеры leaf-модулей: Telegram (`connectors/telegram/send.py`), console
-(`fah_connection/console.py`), NYAD и hello-export. Для NYAD и hello-export
-используется тот же формат `module.yml`; фактический leaf-код находится в его
-отдельном репозитории.
+Элемент массива: `name`, `kind`, `enabled`, `repo`, `manifest`, `subscribe`,
+`publish`, `required_secrets` (только имена), `healthcheck` (тип). Значения
+секретов в view не попадают никогда.
 
 ## Telegram
 
 `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID` читаются только из окружения,
-которое workflow заполняет из GitHub Secrets. Токен помещается в URL Bot API,
-но не выводится в stdout или stderr; сетевые ошибки логируются без текста
-исключения и URL запроса.
+которое workflow заполняет из GitHub Secrets. Токен попадает в URL Bot API,
+но не выводится в stdout/stderr. При отсутствии секретов, `EVENT_JSON` или
+stdin-события коннектор завершается с кодом 0 (skip). HTTP 429, 5xx и сетевые
+ошибки повторяются с backoff (для 429 учитывается `retry_after`, не более
+30 секунд). Недоступность Telegram не отменяет append, не блокирует console и
+не роняет харнес.
 
-При отсутствии секретов или `EVENT_JSON`, а также при некорректном JSON
-коннектор пропускает обработку и завершается с кодом 0. HTTP 429, любой HTTP
-5xx и сетевые ошибки повторяются с backoff (для 429 учитывается
-`retry_after`, не более 30 секунд). Недоступность Telegram не отменяет уже
-выполненный append, не блокирует console и не роняет харнес.
-
-Живая доставка требует настроенных `TELEGRAM_BOT_TOKEN` и
-`TELEGRAM_CHAT_ID` в secrets репозитория
-`free-autonomy-harness/harness-integrations`; эти значения нельзя хранить в
-`modules.json`, `data/events.jsonl`, коде или логах.
+Один и тот же `send.py` работает в двух ролях: top-level dispatch (когда задан
+`EVENT_JSON` — append + рассылка) и модуль-подписчик шины (событие в stdin,
+только `required_secrets` в окружении). Живая доставка требует secrets в
+репозитории `free-autonomy-harness/fah-connection`; значения нельзя хранить
+в `modules.json`, `module.yml`, `data/events.jsonl`, коде или логах.
 
 ## Локальная проверка
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m unittest connectors/telegram/test_send.py -q
+python3 -m unittest discover -s connectors/telegram -p 'test_*.py' -v
 ```
 
-Тесты используют mock для HTTP и sleep, поэтому не требуют секретов и
-сетевого доступа.
+Тесты используют временные модули и mock HTTP/sleep: секретов и сети не
+требуют. Зависимости: `requirements.txt` (PyYAML для строгого разбора
+`module.yml`).
