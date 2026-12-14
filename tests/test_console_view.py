@@ -20,6 +20,8 @@ VIEW_KEYS = {
     "enabled",
     "repo",
     "manifest",
+    "sha",
+    "source",
     "subscribe",
     "publish",
     "required_secrets",
@@ -44,6 +46,8 @@ class ConsoleViewTest(unittest.TestCase):
             self.assertIn(card["healthcheck"], {"command", "http", "tcp"})
             self.assertIsInstance(card["enabled"], bool)
             self.assertTrue(card["repo"].count("/") == 1)
+            self.assertIsNone(card["sha"])
+            self.assertTrue(card["source"].endswith(card["manifest"]))
             for secret_name in card["required_secrets"]:
                 self.assertRegex(secret_name, r"^[A-Z][A-Z0-9_]*$")
 

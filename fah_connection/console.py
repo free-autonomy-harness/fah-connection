@@ -56,15 +56,17 @@ def registry_view(registry: ModuleRegistry) -> list[dict[str, Any]]:
     """Массив карточек модулей для UI: реестр + манифест, без значений секретов."""
 
     view: list[dict[str, Any]] = []
-    for entry in registry.entries:
-        module = entry.module
+    for item in registry.prepare():
+        module = item.module
         view.append(
             {
                 "name": module.name,
                 "kind": module.kind,
-                "enabled": entry.effective_enabled,
-                "repo": entry.repo,
-                "manifest": entry.manifest,
+                "enabled": item.effective_enabled,
+                "repo": item.repo,
+                "manifest": item.manifest,
+                "sha": item.sha,
+                "source": item.source,
                 "subscribe": list(module.subscribe),
                 "publish": list(module.publish),
                 "required_secrets": list(module.required_secrets),
@@ -104,10 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.view:
         try:
             registry = ModuleRegistry.load(args.registry)
+            view = registry_view(registry)
         except (OSError, RegistryValidationError) as exc:
             print(f"console cannot read registry: {exc}", file=sys.stderr)
             return 2
-        print(json.dumps(registry_view(registry), ensure_ascii=False, indent=2))
+        print(json.dumps(view, ensure_ascii=False, indent=2))
         return 0
     try:
         event = read_stdin_event()

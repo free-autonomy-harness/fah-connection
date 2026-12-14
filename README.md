@@ -21,7 +21,9 @@ fah_connection/
   bus.py                         # store-first publish + dispatch
   event_store.py                 # нормализация, канонический id, JSONL append
   manifest.py                    # строгая валидация module.yml
-  modules.py                     # валидация modules.json + изоляция модулей
+  registry.py                    # строгий разбор modules.json (v2 + legacy v1)
+  migrate.py                     # миграция реестров inline/core-v1 -> v2
+  modules.py                     # loader/prepare, memo, изоляция модулей
   executor.py                    # subprocess, таймаут, минимальный env
   console.py                     # console-consumer и UI-view реестра
 data/events.jsonl                # event-store (append-only JSONL)
@@ -102,37 +104,70 @@ follow-up (нужен `contents: write` + commit или внешнее хран�
 
 ## Реестр модулей
 
-Канонический формат реестра повторяет строгий контракт ядра
-(`scripts/module_manifest.py`):
+Канонический формат реестра — v2 (`fah_connection/registry.py`):
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "modules": [
     {
       "name": "hello-export",
       "repo": "free-autonomy-harness/fah-connection",
       "manifest": "modules/hello-export/module.yml",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
       "enabled": true
     }
   ]
 }
 ```
 
-- `version` — целое `1`;
-- `modules` — список записей, у каждой только `name`, `repo`, `manifest`,
-  `enabled`;
-- `manifest` — безопасный относительный путь к `module.yml` **внутри каталога
-  реестра** (по умолчанию `module.yml`); манифест обязан существовать, а его
-  `name` совпадать с именем записи;
+- `version` — целое `2` (v1 читается как legacy, см. «Версии и миграция»);
+- `modules` — список записей: обязательные `name`, `repo`; опциональные
+  `manifest`, `sha`, `enabled`;
+- `repo` — `owner/name` GitHub-репозитория модуля;
+- `manifest` — относительный путь к `module.yml`/`module.yaml` внутри
+  репозитория модуля (по умолчанию `module.yml`); `..`, `.`, абсолютные пути,
+  обратные слэши и NUL запрещены;
+- `sha` — 40-hex коммит, к которому пинован модуль; отсутствие = не пинован,
+  all-zero sha запрещён. В фазе B sha показывается (`--prepare`) и
+  проверяется (`--require-sha`), а загрузка `repo@sha` из кэша — фаза C
+  (`loader.py`);
 - `enabled` — bool, по умолчанию `true`. Модуль исполняется, только если
   включён и в реестре, и в манифесте (fail-closed).
 
-Неизвестные ключи, дубликаты `name`/`manifest`, несуществующие манифесты,
-выход за каталог реестра и невалидный JSON (включая дубликаты JSON-ключей) —
-ошибка. Одно задокументированное отличие от core-валидатора: несколько
-модулей могут быть вендорены в один репозиторий шины, поэтому `repo` не
-обязан быть уникальным (уникальны `name` и `manifest`).
+Неизвестные ключи, дубликаты `name` и `(repo, manifest)`, невалидные
+`repo`/`sha`/`manifest`, невалидный JSON (включая дубликаты JSON-ключей) и
+inline-записи (манифест внутри реестра) — ошибка. Одно задокументированное
+отличие от core-валидатора: несколько модулей могут быть вендорены в один
+репозиторий шины, поэтому `repo` не обязан быть уникальным (уникальны `name` и
+пара `(repo, manifest)`).
+
+### Версии и миграция
+
+v1 (`{"version": 1, "modules": [{name, repo, manifest, enabled}]}`) читается
+для совместимости: манифест локальный, рядом с реестром, `sha` в v1 запрещён;
+загрузка v1 даёт `DeprecationWarning`. Inline-формат (поля
+`kind`/`entrypoint`/`healthcheck` прямо в записи реестра) больше не
+исполняется: `ModuleRegistry.load` падает с подсказкой мигратора.
+
+`fah_connection/migrate.py` переводит реестр в v2:
+
+```bash
+python3 -m fah_connection.migrate --registry modules.json            # в stdout
+python3 -m fah_connection.migrate --registry modules.json \
+    --repo-map repo-map.json --sha-map sha-map.json --out modules.json --force
+```
+
+- inline → v2: обязателен `--repo-map` (`{name: owner/repo}`); inline-поля
+  заменяются ссылкой на `module.yml` в репозитории модуля;
+- `--sha-map` (`{name: 40hex}`) пиннит записи; без него — warning, а с
+  `--strict` — ошибка;
+- core-v1 → v2: `repo`/`manifest` сохраняются, `sha` берётся из `--sha-map`;
+  локальные манифесты проверяются (битый/отсутствующий — ошибка);
+- v2 идемпотентен; дубли `name` и `(repo, manifest)` после миграции —
+  ошибка;
+- `--dry-run` ничего не пишет; `--out` пишется атомарно (`os.replace`), и
+  существующий файл перезаписывается только с `--force`.
 
 ### module.yml
 
@@ -160,8 +195,16 @@ follow-up (нужен `contents: write` + commit или внешнее хран�
 ```bash
 python3 -m fah_connection.manifest modules/hello-export/module.yml --json
 python3 -m fah_connection.modules --registry modules.json
+python3 -m fah_connection.modules --registry modules.json --prepare --offline
+python3 -m fah_connection.modules --registry modules.json --require-sha
 python3 -m fah_connection.modules --registry modules.json --health
 ```
+
+`ModuleRegistry.prepare(loader)` мемоизирует загрузку: каждый манифест
+читается один раз, `dispatch`/`healthchecks` принимают `loader` и готовят
+записи сами. `--prepare` печатает `name/version/sha/source`, `--offline`
+фиксирует запрет сети (в фазе B загрузчик и так локальный), `--require-sha`
+требует sha у каждого включённого модуля.
 
 ## Исполнение модулей (изоляция)
 
@@ -185,8 +228,8 @@ python3 -m fah_connection.modules --registry modules.json --health
 
 ## hello-export
 
-Эталонный модуль E2E-1 (`modules/hello-export/`): вендорен в шину на
-фиксированном SHA, пока нет загрузчика `repo@sha`.
+Эталонный модуль E2E-1 (`modules/hello-export/`): вендорен в шину (загрузчик
+`repo@sha` из кэша появится в фазе C, `loader.py`).
 
 - `hello_export/events.py`: `consume(event) -> bool` дописывает событие
   строкой JSONL в `FAH_HELLO_EXPORT_OUT` (или `data/hello-export.jsonl`) и
@@ -204,9 +247,10 @@ python3 -m fah_connection.modules --registry modules.json --health
 python3 -m fah_connection.console --view --registry modules.json
 ```
 
-Элемент массива: `name`, `kind`, `enabled`, `repo`, `manifest`, `subscribe`,
-`publish`, `required_secrets` (только имена), `healthcheck` (тип). Значения
-секретов в view не попадают никогда.
+Элемент массива: `name`, `kind`, `enabled`, `repo`, `manifest`, `sha`,
+`source` (путь, откуда загружен манифест), `subscribe`, `publish`,
+`required_secrets` (только имена), `healthcheck` (тип). Значения секретов в
+view не попадают никогда.
 
 ## Telegram
 

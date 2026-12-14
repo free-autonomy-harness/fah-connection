@@ -71,9 +71,15 @@ class EventBus:
 
         if registry is None:
             return ()
+        try:
+            prepared = registry.prepare()
+        except (Exception, SystemExit):
+            # Сломанный манифест не должен блокировать append; имена секретов
+            # неизвестного модуля всё равно не определить.
+            return ()
         values: list[str] = []
-        for entry in registry.entries:
-            for name in entry.module.required_secrets:
+        for item in prepared:
+            for name in item.module.required_secrets:
                 value = os.environ.get(name, "")
                 if value.strip():
                     values.append(value)

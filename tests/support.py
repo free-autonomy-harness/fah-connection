@@ -103,18 +103,24 @@ def registry_entry(
     manifest: str | None = None,
     repo: str | None = None,
     enabled: bool = True,
+    sha: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "name": name,
         "repo": repo or f"test/{name}",
         "manifest": manifest or f"modules/{name}/module.yml",
         "enabled": enabled,
     }
+    if sha is not None:
+        entry["sha"] = sha
+    return entry
 
 
-def write_registry(directory: str | Path, entries: list[dict[str, Any]]) -> Path:
+def write_registry(
+    directory: str | Path, entries: list[dict[str, Any]], *, version: int = 2
+) -> Path:
     path = Path(directory) / "modules.json"
     path.write_text(
-        json.dumps({"version": 1, "modules": entries}, indent=2), encoding="utf-8"
+        json.dumps({"version": version, "modules": entries}, indent=2), encoding="utf-8"
     )
     return path

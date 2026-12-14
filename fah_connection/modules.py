@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-"""Канонический реестр модулей FAH: строгий формат ядра и изоляция вызовов.
+"""Канонический реестр модулей FAH: разбор ``modules.json`` и изоляция вызовов.
 
-``modules.json`` (JSON рядом с манифестами)::
+Документ реестра валидируется ``fah_connection.registry``::
 
-    {"version": 1,
+    {"version": 2,
      "modules": [{"name": "hello-export",
                   "repo": "free-autonomy-harness/fah-connection",
                   "manifest": "modules/hello-export/module.yml",
+                  "sha": "<40 hex | отсутствует>",
                   "enabled": true}]}
 
-Каждая запись ссылается на ``module.yml`` внутри каталога реестра; манифест
-валидируется строгим контрактом ядра (``fah_connection.manifest``), имя в
-манифесте обязано совпадать с именем записи. Неизвестные ключи, дубликаты
-имён/манифестов, несуществующие манифесты и выход за каталог реестра —
-ошибки (fail-closed).
+Запись реестра описывает источник модуля (repo + manifest + опциональный
+sha). Манифест загружается загрузчиком (``loader``): в фазе B это локальный
+``LocalLoader`` (каталог реестра, без сети); ``prepare(loader)`` мемоизирует
+результат, поэтому каждый модуль грузится один раз. ``dispatch`` и
+``healthchecks`` принимают loader и готовят записи сами.
 
 Одно намеренное отличие от core-валидатора: несколько модулей могут быть
-вендорены в один репозиторий шины, поэтому ``repo`` не обязан быть уникальным
-(уникальны ``name`` и ``manifest``). Это зафиксировано в README.
+вендорены в один репозиторий шины, поэтому ``repo`` не обязан быть
+уникальным (уникальны ``name`` и пара ``(repo, manifest)``). Это
+зафиксировано в README.
 """
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .errors import ManifestError, RegistryValidationError
 from .executor import (
@@ -36,31 +36,28 @@ from .executor import (
     redact,
     run_entrypoint,
 )
-from .manifest import NAME_RE, load_manifest
+from .manifest import load_manifest
+from .registry import (
+    RegistryEntry,
+    default_registry_path,
+    load_registry as load_registry_document,
+    parse_registry,
+)
 
 __all__ = [
     "HealthResult",
+    "LocalLoader",
+    "Loader",
     "Module",
     "ModuleRegistry",
     "ModuleResult",
+    "PreparedModule",
     "RegistryEntry",
     "RegistryValidationError",
+    "default_registry_path",
     "load_registry",
     "validate_registry",
 ]
-
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REGISTRY_PATH = ROOT / "modules.json"
-
-REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
-# Имя файла манифеста в реестре: фиксировано контрактом, traversal запрещён.
-REGISTRY_MANIFEST_RE = re.compile(
-    r"^(?!.*(?:^|/)\.\.(?:/|$))(?:[A-Za-z0-9_.@+-]+/)*module\.(?:yml|yaml)$"
-)
-REGISTRY_KEYS = frozenset({"version", "modules"})
-REGISTRY_ENTRY_KEYS = frozenset({"name", "repo", "manifest", "enabled"})
-MAX_REGISTRY_BYTES = 1024 * 1024
-MAX_MODULES = 64
 
 
 @dataclass(frozen=True)
@@ -103,15 +100,37 @@ def _module_from_manifest(document: Mapping[str, Any]) -> Module:
 
 
 @dataclass(frozen=True)
-class RegistryEntry:
-    """Запись modules.json вместе с загруженным и провалидированным манифестом."""
+class PreparedModule:
+    """Запись реестра + загруженный и провалидированный манифест."""
 
-    name: str
-    repo: str
-    manifest: str
-    enabled: bool
+    entry: RegistryEntry
     module: Module
     manifest_path: Path
+    source: str
+
+    @property
+    def name(self) -> str:
+        return self.entry.name
+
+    @property
+    def repo(self) -> str:
+        return self.entry.repo
+
+    @property
+    def manifest(self) -> str:
+        return self.entry.manifest
+
+    @property
+    def sha(self) -> str | None:
+        return self.entry.sha
+
+    @property
+    def enabled(self) -> bool:
+        return self.entry.enabled
+
+    @property
+    def version(self) -> int:
+        return self.entry.version
 
     @property
     def module_dir(self) -> Path:
@@ -121,7 +140,57 @@ class RegistryEntry:
     def effective_enabled(self) -> bool:
         """Оба переключателя (реестр и манифест) должны быть true (fail-closed)."""
 
-        return self.enabled and self.module.enabled
+        return self.entry.enabled and self.module.enabled
+
+
+# Загрузчик записи реестра: возвращает подготовленный модуль или падает
+# RegistryValidationError. Фаза C (loader.py) добавит загрузку repo@sha из кэша.
+Loader = Callable[[RegistryEntry], PreparedModule]
+
+
+@dataclass
+class LocalLoader:
+    """Локальный загрузчик: манифест из каталога реестра, без сети.
+
+    ``offline`` фиксирует намерение не ходить в сеть; в фазе B сеть и так не
+    используется, флаг станет значимым в фазе C (loader.py, repo@sha).
+    """
+
+    registry_dir: Path
+    offline: bool = False
+
+    def __post_init__(self) -> None:
+        self.registry_dir = Path(self.registry_dir).resolve()
+
+    def __call__(self, entry: RegistryEntry) -> PreparedModule:
+        base = self.registry_dir
+        manifest_path = (base / entry.manifest).resolve()
+        if base not in manifest_path.parents:
+            raise RegistryValidationError(
+                f"модуль {entry.name!r}: manifest {entry.manifest!r} выходит за каталог "
+                "реестра (fail-closed)"
+            )
+        if not manifest_path.is_file():
+            mode = "offline" if self.offline else "local"
+            raise RegistryValidationError(
+                f"модуль {entry.name!r}: манифест не найден: {manifest_path} "
+                f"({mode}; загрузка repo@sha из кэша — фаза C loader.py)"
+            )
+        try:
+            document = load_manifest(manifest_path)
+        except ManifestError as exc:
+            raise RegistryValidationError(f"модуль {entry.name!r}: {exc}") from exc
+        module = _module_from_manifest(document)
+        if module.name != entry.name:
+            raise RegistryValidationError(
+                f"модуль {entry.name!r}: имя в манифесте {module.name!r} не совпадает"
+            )
+        return PreparedModule(
+            entry=entry,
+            module=module,
+            manifest_path=manifest_path,
+            source=str(manifest_path),
+        )
 
 
 @dataclass(frozen=True)
@@ -140,151 +209,73 @@ class ModuleResult:
     status: str  # delivered | skipped | disabled | missing-secrets | unhealthy | timeout | error
 
 
-def default_registry_path() -> Path:
-    return Path(os.environ.get("FAH_MODULES", str(DEFAULT_REGISTRY_PATH)))
-
-
-def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise RegistryValidationError(f"дубликат JSON-ключа {key!r} (fail-closed)")
-        result[key] = value
-    return result
-
-
-def _text(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise RegistryValidationError(f"{field} must be a non-empty string")
-    return value.strip()
-
-
-def validate_registry(
-    document: Mapping[str, Any],
-    *,
-    registry_dir: str | Path = ".",
-) -> tuple[RegistryEntry, ...]:
-    """Провалидировать modules.json и загрузить все module.yml (fail-closed)."""
-    if not isinstance(document, Mapping):
-        raise RegistryValidationError("registry root must be an object")
-    unknown = set(document) - REGISTRY_KEYS
-    if unknown:
-        raise RegistryValidationError(
-            f"unknown registry fields: {', '.join(sorted(map(str, unknown)))}"
-        )
-    version = document.get("version", 1)
-    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
-        raise RegistryValidationError("registry version must be the integer 1")
-    raw_modules = document.get("modules")
-    if not isinstance(raw_modules, list):
-        raise RegistryValidationError("registry modules must be a list")
-    if len(raw_modules) > MAX_MODULES:
-        raise RegistryValidationError(f"registry modules must not exceed {MAX_MODULES} entries")
-
-    base = Path(registry_dir).resolve()
-    entries: list[RegistryEntry] = []
-    seen_names: set[str] = set()
-    seen_manifests: set[str] = set()
-    for index, raw in enumerate(raw_modules):
-        where = f"modules[{index}]"
-        if not isinstance(raw, Mapping):
-            raise RegistryValidationError(f"{where} must be an object")
-        unknown = set(raw) - REGISTRY_ENTRY_KEYS
-        if unknown:
-            raise RegistryValidationError(
-                f"{where}: unknown fields: {', '.join(sorted(map(str, unknown)))}"
-            )
-        missing = {"name", "repo"} - set(raw)
-        if missing:
-            raise RegistryValidationError(f"{where}: missing fields: {', '.join(sorted(missing))}")
-        name = _text(raw["name"], f"{where}.name")
-        if not NAME_RE.fullmatch(name):
-            raise RegistryValidationError(f"{where}.name is not a DNS-style module name")
-        repo = _text(raw["repo"], f"{where}.repo")
-        if not REPO_RE.fullmatch(repo) or ".." in repo:
-            raise RegistryValidationError(f"{where}.repo must look like owner/repo")
-        manifest_rel = raw.get("manifest", "module.yml")
-        if not isinstance(manifest_rel, str) or not REGISTRY_MANIFEST_RE.fullmatch(manifest_rel):
-            raise RegistryValidationError(
-                f"{where}.manifest must be a relative path to module.yml(yaml) "
-                "inside the registry directory"
-            )
-        enabled = raw.get("enabled", True)
-        if not isinstance(enabled, bool):
-            raise RegistryValidationError(f"{where}.enabled must be a boolean")
-        if name in seen_names:
-            raise RegistryValidationError(f"duplicate module name {name!r}")
-        if manifest_rel in seen_manifests:
-            raise RegistryValidationError(f"duplicate module manifest {manifest_rel!r}")
-        seen_names.add(name)
-        seen_manifests.add(manifest_rel)
-
-        manifest_path = (base / manifest_rel).resolve()
-        if base not in manifest_path.parents:
-            raise RegistryValidationError(
-                f"{where}.manifest escapes the registry directory (fail-closed)"
-            )
-        if not manifest_path.is_file():
-            raise RegistryValidationError(f"{where}.manifest not found: {manifest_path}")
-        try:
-            manifest_document = load_manifest(manifest_path)
-        except ManifestError as exc:
-            raise RegistryValidationError(f"{where}: {exc}") from exc
-        module = _module_from_manifest(manifest_document)
-        if module.name != name:
-            raise RegistryValidationError(
-                f"{where}: manifest name {module.name!r} does not match registry name {name!r}"
-            )
-        entries.append(
-            RegistryEntry(
-                name=name,
-                repo=repo,
-                manifest=manifest_rel,
-                enabled=enabled,
-                module=module,
-                manifest_path=manifest_path,
-            )
-        )
-    return tuple(entries)
-
-
 class ModuleRegistry:
-    def __init__(self, entries: Sequence[RegistryEntry]) -> None:
+    def __init__(
+        self,
+        entries: Sequence[RegistryEntry],
+        *,
+        registry_path: str | os.PathLike[str] | None = None,
+        registry_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
         self.entries = tuple(entries)
+        self.registry_path = (
+            Path(registry_path).resolve() if registry_path is not None else None
+        )
+        if registry_dir is not None:
+            self.registry_dir = Path(registry_dir).resolve()
+        elif self.registry_path is not None:
+            self.registry_dir = self.registry_path.parent
+        else:
+            self.registry_dir = Path.cwd()
+        # memo: имя модуля -> подготовленный манифест (каждый грузится один раз).
+        self._prepared: dict[str, PreparedModule] = {}
 
     @property
     def modules(self) -> tuple[Module, ...]:
-        return tuple(entry.module for entry in self.entries)
+        return tuple(item.module for item in self.prepare())
 
     @classmethod
     def from_dict(
         cls,
         document: Mapping[str, Any],
         *,
-        registry_dir: str | Path = ".",
+        registry_dir: str | os.PathLike[str] = ".",
     ) -> "ModuleRegistry":
-        return cls(validate_registry(document, registry_dir=registry_dir))
+        return cls(parse_registry(document), registry_dir=registry_dir)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "ModuleRegistry":
         registry_path = Path(path) if path is not None else default_registry_path()
-        try:
-            raw = registry_path.read_bytes()
-        except OSError as exc:
-            raise RegistryValidationError(f"{registry_path}: cannot read registry: {exc}") from exc
-        if len(raw) > MAX_REGISTRY_BYTES:
+        return cls(load_registry_document(registry_path), registry_path=registry_path)
+
+    def local_loader(self, *, offline: bool = False) -> LocalLoader:
+        return LocalLoader(self.registry_dir, offline=offline)
+
+    def prepare(self, loader: Loader | None = None) -> tuple[PreparedModule, ...]:
+        """Загрузить манифесты всех записей (memo: повторный вызов не перечитывает)."""
+        if loader is None:
+            loader = self.local_loader()
+        for entry in self.entries:
+            if entry.name not in self._prepared:
+                self._prepared[entry.name] = loader(entry)
+        return tuple(self._prepared[entry.name] for entry in self.entries)
+
+    @property
+    def prepared(self) -> tuple[PreparedModule, ...]:
+        """Уже подготовленные модули в порядке реестра (без загрузки новых)."""
+        return tuple(
+            self._prepared[entry.name]
+            for entry in self.entries
+            if entry.name in self._prepared
+        )
+
+    def require_sha(self) -> None:
+        """Fail-closed: у каждого включённого модуля должен быть sha-pin."""
+        missing = [entry.name for entry in self.entries if entry.enabled and entry.sha is None]
+        if missing:
             raise RegistryValidationError(
-                f"{registry_path}: registry larger than {MAX_REGISTRY_BYTES} bytes (fail-closed)"
+                "--require-sha: у включённых модулей нет sha: " + ", ".join(missing)
             )
-        try:
-            document = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_json_keys)
-        except UnicodeDecodeError as exc:
-            raise RegistryValidationError(f"{registry_path}: registry is not UTF-8") from exc
-        except json.JSONDecodeError as exc:
-            raise RegistryValidationError(
-                f"{registry_path}: invalid registry JSON at line {exc.lineno}, column {exc.colno}"
-            ) from exc
-        return cls.from_dict(document, registry_dir=registry_path.resolve().parent)
 
     @staticmethod
     def _subscribes(module: Module, event: Mapping[str, Any]) -> bool:
@@ -308,41 +299,49 @@ class ModuleRegistry:
 
     def check_health(
         self,
-        entry: RegistryEntry,
+        item: PreparedModule,
         *,
         parent_env: Mapping[str, str] | None = None,
     ) -> HealthResult:
-        if not entry.effective_enabled:
-            return HealthResult(entry.name, "disabled")
-        healthy = check_health(entry.module, entry.module_dir, parent_env=parent_env)
-        return HealthResult(entry.name, "healthy" if healthy else "unhealthy")
+        if not item.effective_enabled:
+            return HealthResult(item.name, "disabled")
+        healthy = check_health(item.module, item.module_dir, parent_env=parent_env)
+        return HealthResult(item.name, "healthy" if healthy else "unhealthy")
 
-    def healthchecks(self, *, parent_env: Mapping[str, str] | None = None) -> list[HealthResult]:
-        return [self.check_health(entry, parent_env=parent_env) for entry in self.entries]
+    def healthchecks(
+        self,
+        *,
+        loader: Loader | None = None,
+        parent_env: Mapping[str, str] | None = None,
+    ) -> list[HealthResult]:
+        return [
+            self.check_health(item, parent_env=parent_env) for item in self.prepare(loader)
+        ]
 
     def dispatch(
         self,
         event: Mapping[str, Any],
         *,
+        loader: Loader | None = None,
         parent_env: Mapping[str, str] | None = None,
     ) -> list[ModuleResult]:
         """Вызвать подписчиков изолированно; ошибка одного не прерывает остальных."""
         source = os.environ if parent_env is None else parent_env
         results: list[ModuleResult] = []
-        for entry in self.entries:
-            module = entry.module
+        for item in self.prepare(loader):
+            module = item.module
             if not self._subscribes(module, event):
                 continue
-            if not entry.effective_enabled:
+            if not item.effective_enabled:
                 results.append(ModuleResult(module.name, "disabled"))
                 continue
             if self._missing_secrets(module, source):
                 results.append(ModuleResult(module.name, "missing-secrets"))
                 continue
-            if not check_health(module, entry.module_dir, parent_env=source):
+            if not check_health(module, item.module_dir, parent_env=source):
                 results.append(ModuleResult(module.name, "unhealthy"))
                 continue
-            run = run_entrypoint(module, entry.module_dir, event, parent_env=source)
+            run = run_entrypoint(module, item.module_dir, event, parent_env=source)
             secrets = self._secret_values(module, source)
             if run.stdout:
                 print(redact(run.stdout, secrets), end="" if run.stdout.endswith("\n") else "\n")
@@ -356,25 +355,70 @@ class ModuleRegistry:
         return results
 
 
+def validate_registry(
+    document: Mapping[str, Any],
+    *,
+    registry_dir: str | os.PathLike[str] = ".",
+) -> tuple[PreparedModule, ...]:
+    """Совместимость: провалидировать документ и локально загрузить манифесты."""
+    return ModuleRegistry.from_dict(document, registry_dir=registry_dir).prepare()
+
+
 def load_registry(path: str | os.PathLike[str] | None = None) -> ModuleRegistry:
     return ModuleRegistry.load(path)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate modules.json and run module health-checks")
+    parser = argparse.ArgumentParser(
+        description="Validate modules.json, prepare manifests and run module health-checks"
+    )
     parser.add_argument("--registry", default=str(default_registry_path()))
     parser.add_argument("--health", action="store_true")
+    parser.add_argument(
+        "--prepare", action="store_true", help="загрузить манифесты и показать sha/source"
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="не выходить в сеть (в фазе B загрузчик и так локальный)",
+    )
+    parser.add_argument(
+        "--require-sha",
+        action="store_true",
+        help="ошибка, если у включённого модуля нет sha-pin",
+    )
     args = parser.parse_args(argv)
     try:
         registry = ModuleRegistry.load(args.registry)
+        if args.require_sha:
+            registry.require_sha()
     except (OSError, RegistryValidationError) as exc:
         print(f"registry invalid: {exc}", file=sys.stderr)
         return 2
+    loader = registry.local_loader(offline=args.offline)
+    if args.prepare:
+        try:
+            for item in registry.prepare(loader):
+                print(
+                    f"{item.name}: version={item.version} "
+                    f"sha={item.sha or '-'} source={item.source}"
+                )
+        except RegistryValidationError as exc:
+            print(f"registry invalid: {exc}", file=sys.stderr)
+            return 2
+        if not args.health:
+            return 0
     if not args.health:
-        print(f"registry ok: {len(registry.entries)} modules")
+        pinned = sum(1 for entry in registry.entries if entry.pinned)
+        print(f"registry ok: {len(registry.entries)} modules ({pinned} pinned)")
         return 0
     unhealthy = False
-    for result in registry.healthchecks():
+    try:
+        results = registry.healthchecks(loader=loader)
+    except RegistryValidationError as exc:
+        print(f"registry invalid: {exc}", file=sys.stderr)
+        return 2
+    for result in results:
         print(f"{result.module}: {result.status}")
         unhealthy = unhealthy or result.status == "unhealthy"
     return 1 if unhealthy else 0
