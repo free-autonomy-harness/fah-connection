@@ -1,1 +1,2 @@
-# fah-connection has no third-party dependencies yet (tests use the standard library).
+# PyYAML is required for strict module.yml parsing (fah_connection.manifest).
+PyYAML>=6.0,<7
