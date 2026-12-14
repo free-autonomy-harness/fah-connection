@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,23 +155,82 @@ def event_identity(event: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def _parse_lines(lines: list[str], path: Path) -> list[dict[str, Any]]:
+def _decode_event(line: bytes, line_number: int, path: Path) -> dict[str, Any]:
+    """Строка JSONL как событие; любая ошибка входа — EventStoreError."""
+
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EventStoreError(f"invalid UTF-8 at line {line_number} in {path}") from exc
+    try:
+        event = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise EventStoreError(f"invalid JSONL at line {line_number} in {path}") from exc
+    if not isinstance(event, dict):
+        raise EventStoreError(f"event at line {line_number} in {path} is not an object")
+    return event
+
+
+def _parse_lines(lines: Iterable[bytes], path: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     for line_number, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise EventStoreError(f"invalid JSONL at line {line_number} in {path}") from exc
-        if not isinstance(event, dict):
-            raise EventStoreError(f"event at line {line_number} in {path} is not an object")
-        events.append(event)
+        events.append(_decode_event(line, line_number, path))
     return events
 
 
+def _parse_prefix(raw: bytes, path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Разобрать валидный префикс JSONL: (события, длина префикса в байтах).
+
+    Незавершённой может быть только последняя строка (сбой посреди append, без
+    завершающего newline): она не разбирается и остаётся за пределами префикса
+    для recovery. Любая другая невалидная строка — ошибка store (fail-closed).
+    """
+
+    events: list[dict[str, Any]] = []
+    offset = 0
+    chunks = raw.split(b"\n")
+    for line_number, chunk in enumerate(chunks, 1):
+        is_last = line_number == len(chunks)
+        next_offset = offset + len(chunk) + (0 if is_last else 1)
+        if not chunk.strip():
+            offset = next_offset
+            continue
+        try:
+            event = _decode_event(chunk, line_number, path)
+        except EventStoreError:
+            if not is_last:
+                raise
+            break
+        events.append(event)
+        offset = next_offset
+    return events, offset
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _quarantine(path: Path, tail: bytes) -> Path:
+    """Сохранить повреждённый хвост рядом со store, чтобы данные не пропали."""
+
+    quarantine = Path(str(path) + ".quarantine")
+    with quarantine.open("ab") as handle:
+        handle.write(tail)
+        if not tail.endswith(b"\n"):
+            handle.write(b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return quarantine
+
+
 class EventStore:
-    """JSONL-хранилище с lock на время проверки id и append."""
+    """JSONL-хранилище: читатели под LOCK_SH, append под LOCK_EX."""
 
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
         self.path = Path(path) if path is not None else default_store_path()
@@ -178,8 +238,14 @@ class EventStore:
     def read_events(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        with self.path.open("r", encoding="utf-8") as handle:
-            return _parse_lines(handle.readlines(), self.path)
+        with self.path.open("rb") as handle:
+            # Читатель не должен видеть недописанную строку живого append.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            try:
+                raw = handle.read()
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return _parse_lines(raw.split(b"\n"), self.path)
 
     def append(
         self,
@@ -197,19 +263,50 @@ class EventStore:
             secret_values=secret_values,
         )
         identity = event_identity(event)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a+", encoding="utf-8") as handle:
+        directory = self.path.parent
+        directory_existed = directory.exists()
+        directory.mkdir(parents=True, exist_ok=True)
+        file_existed = self.path.exists()
+        encoded = (
+            json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        )
+        with self.path.open("a+b") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            handle.seek(0)
-            events = _parse_lines(handle.readlines(), self.path)
-            if identity is not None:
-                for existing in events:
-                    if event_identity(existing) == identity:
-                        return AppendResult(existing, False)
-            handle.seek(0, os.SEEK_END)
-            handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+            try:
+                handle.seek(0)
+                raw = handle.read()
+                events, valid_bytes = _parse_prefix(raw, self.path)
+                if valid_bytes < len(raw):
+                    # Хвост после сбоя писателя: карантин + truncate до последней
+                    # валидной строки, чтобы следующая запись не склеилась с мусором.
+                    tail = raw[valid_bytes:]
+                    quarantine = _quarantine(self.path, tail)
+                    handle.truncate(valid_bytes)
+                    os.fsync(handle.fileno())
+                    print(
+                        f"[event-store] partial last line in {self.path}: "
+                        f"{len(tail)} bytes quarantined to {quarantine}",
+                        file=sys.stderr,
+                    )
+                    raw = raw[:valid_bytes]
+                if identity is not None:
+                    for existing in events:
+                        if event_identity(existing) == identity:
+                            return AppendResult(existing, False)
+                handle.seek(0, os.SEEK_END)
+                if raw and not raw.endswith(b"\n"):
+                    # Последняя строка валидна, но без разделителя: дописать его,
+                    # иначе новая запись склеится с ней в одну строку.
+                    handle.write(b"\n")
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if not file_existed:
+            _fsync_directory(directory)
+        if not directory_existed:
+            _fsync_directory(directory.parent)
         return AppendResult(event, True)
 
 

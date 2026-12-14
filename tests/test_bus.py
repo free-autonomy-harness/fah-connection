@@ -15,11 +15,12 @@ from unittest import mock
 
 from fah_connection import executor
 from fah_connection.bus import EventBus
-from fah_connection.event_store import EventStore
+from fah_connection.event_store import EventStore, EventStoreError
 from fah_connection.modules import ModuleRegistry
 
 from support import (
     CRASH_SCRIPT,
+    FLAKY_SCRIPT,
     LEAK_SCRIPT,
     RECORD_SCRIPT,
     ROOT,
@@ -96,11 +97,67 @@ class StoreFirstTest(BusTestCase):
         second = self.publish(registry_path, payload)
         self.assertTrue(first.append.appended)
         self.assertFalse(second.append.appended)
-        self.assertEqual(second.modules, ())
+        # Результат первой доставки возвращается, но модуль не перезапускается.
+        self.assertEqual(
+            [(item.module, item.status) for item in second.modules],
+            [("probe", "delivered")],
+        )
         self.assertEqual(len(self.records(module_dir)), 1)
         stored = self.store.read_events()
         self.assertEqual(len(stored), 1)
         self.assertTrue(stored[0]["id"].startswith("sha256:"))
+
+    def test_read_back_error_after_append_still_dispatches(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        stderr = io.StringIO()
+        with mock.patch.object(
+            EventBus, "_stored_event", side_effect=EventStoreError("read boom")
+        ), redirect_stderr(stderr):
+            result = bus.publish(dict(EVENT, id="append-then-read-error"))
+        self.assertTrue(result.append.appended)
+        self.assertEqual(
+            [(item.module, item.status) for item in result.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(self.records(module_dir)[0]["event"]["id"], "append-then-read-error")
+        self.assertEqual(len(self.store.read_events()), 1)
+        self.assertIn("read-back", stderr.getvalue())
+
+    def test_duplicate_redelivers_only_modules_without_success(self) -> None:
+        flaky_dir = self.module("flaky", script=FLAKY_SCRIPT)
+        steady_dir = self.module("steady")
+        registry_path = self.registry(registry_entry("flaky"), registry_entry("steady"))
+        first = self.publish(registry_path, dict(EVENT, id="dup-1"))
+        self.assertEqual(
+            [(item.module, item.status) for item in first.modules],
+            [("flaky", "error"), ("steady", "delivered")],
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            second = self.publish(registry_path, dict(EVENT, id="dup-1"))
+        self.assertFalse(second.append.appended)
+        self.assertEqual(
+            [(item.module, item.status) for item in second.modules],
+            [("flaky", "delivered"), ("steady", "delivered")],
+        )
+        # steady уже получил success и не перезапускался; flaky до-доставлен.
+        self.assertEqual(len(self.records(steady_dir)), 1)
+        self.assertEqual(len(self.records(flaky_dir)), 1)
+        self.assertIn("duplicate", stderr.getvalue())
+
+    def test_duplicate_after_success_replays_without_running_modules(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        self.publish(registry_path, dict(EVENT, id="dup-2"))
+        second = self.publish(registry_path, dict(EVENT, id="dup-2"))
+        self.assertFalse(second.append.appended)
+        self.assertEqual(
+            [(item.module, item.status) for item in second.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(len(self.records(module_dir)), 1)
 
     def test_invalid_registry_does_not_rollback_append(self) -> None:
         result = self.publish(self.base / "absent.json")

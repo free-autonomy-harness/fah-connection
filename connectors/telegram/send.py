@@ -45,22 +45,39 @@ def send_message(token: str, chat_id: str, text: str, *, timeout: int = TIMEOUT)
         return json.loads(resp.read())
 
 
+def _retry_after(body: object, default: int = 2) -> int:
+    """retry_after из ответа Telegram: целое, не отрицательное, не более 30."""
+
+    value = default
+    if isinstance(body, dict):
+        parameters = body.get("parameters")
+        if isinstance(parameters, dict):
+            try:
+                value = int(parameters.get("retry_after", default))
+            except (TypeError, ValueError):
+                value = default
+    return max(0, min(value, 30))
+
+
+def _accepted(body: object) -> bool:
+    """Telegram отвечает HTTP 200 и с {"ok": false}: успех только ok is True."""
+
+    return isinstance(body, dict) and body.get("ok") is True
+
+
 def send_with_retry(token: str, chat_id: str, text: str, *, attempts: int = 3) -> bool:
-    """Отправка с retry (429/сеть). Возвращает True при доставке."""
+    """Отправка с retry (429/сеть). Возвращает True только при ok is True."""
     for attempt in range(1, attempts + 1):
         try:
-            send_message(token, chat_id, text)
-            return True
+            body = send_message(token, chat_id, text)
         except urllib.error.HTTPError as exc:
             code = exc.code
             if code == 429 and attempt < attempts:
-                retry_after = 2
                 try:
-                    body = json.loads(exc.read().decode("utf-8", "replace"))
-                    retry_after = int(body.get("parameters", {}).get("retry_after", 2))
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(min(retry_after, 30))
+                    error_body = json.loads(exc.read().decode("utf-8", "replace"))
+                except (OSError, ValueError):
+                    error_body = {}
+                time.sleep(_retry_after(error_body))
                 continue
             if 500 <= code < 600 and attempt < attempts:
                 time.sleep(2 * attempt)
@@ -75,6 +92,22 @@ def send_with_retry(token: str, chat_id: str, text: str, *, attempts: int = 3) -
                 continue
             print("[telegram] network error — skip", file=sys.stderr)
             return False
+        except ValueError:
+            # HTTP 200 с невалидным JSON: тело ответа не логируем.
+            print("[telegram] malformed API response — skip", file=sys.stderr)
+            return False
+        if _accepted(body):
+            return True
+        error_code = body.get("error_code") if isinstance(body, dict) else None
+        if error_code == 429 and attempt < attempts:
+            time.sleep(_retry_after(body))
+            continue
+        # Тело ответа не логируем: Telegram может вернуть эхо запроса.
+        print(
+            f"[telegram] API error {error_code if error_code is not None else 'unknown'} — skip",
+            file=sys.stderr,
+        )
+        return False
     return False
 
 

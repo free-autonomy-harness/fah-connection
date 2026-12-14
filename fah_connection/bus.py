@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from .event_store import (
     AppendResult,
@@ -84,18 +87,131 @@ class EventBus:
         # redaction; запись в store всё равно выполняется до вызова модулей.
         registry = self._load_registry()
         append = self.store.append(payload, secret_values=self._secret_values(registry))
-        if not append.appended:
-            return PublishResult(append, ())
-        stored = self._stored_event(append.event)
-        if registry is None:
-            # Append уже завершён: сломанный реестр не откатывает и не блокирует событие.
-            return PublishResult(append, (ModuleResult("registry", "invalid"),))
         try:
-            results = registry.dispatch(stored)
+            modules = self._deliver(append, registry)
+        except Exception as exc:  # noqa: BLE001 - после durable append наружу ничего не бросаем
+            print(
+                f"[bus] delivery failed after append: {exc.__class__.__name__}",
+                file=sys.stderr,
+            )
+            modules = (ModuleResult("registry", "error"),)
+        return PublishResult(append, modules)
+
+    def _deliver(
+        self, append: AppendResult, registry: ModuleRegistry | None
+    ) -> tuple[ModuleResult, ...]:
+        if append.appended:
+            try:
+                stored = self._stored_event(append.event)
+            except EventStoreError:
+                # Append уже durable: сбой read-back не отменяет доставку.
+                stored = dict(append.event)
+                print(
+                    "[bus] read-back after append failed: dispatching appended event",
+                    file=sys.stderr,
+                )
+        else:
+            # Дубликат: append.event уже прочитан из store под lock.
+            stored = dict(append.event)
+            print(
+                f"[bus] duplicate event {event_identity(stored)}: "
+                "delivering to modules without success",
+                file=sys.stderr,
+            )
+        with self._delivery_ledger(stored) as received:
+            delivered = tuple(
+                name for name, status in received.items() if status == "delivered"
+            )
+            results = self._dispatch(registry, stored, delivered)
+            for result in results:
+                received[result.module] = result.status
+        return tuple(results)
+
+    @staticmethod
+    def _dispatch(
+        registry: ModuleRegistry | None,
+        event: Mapping[str, Any],
+        delivered: tuple[str, ...] = (),
+    ) -> list[ModuleResult]:
+        if registry is None:
+            return [ModuleResult("registry", "invalid")]
+        try:
+            return registry.dispatch(event, delivered=delivered)
         except (Exception, SystemExit):
             # Последний барьер для ошибки самого dispatcher, а не рабочего кода модуля.
-            results = [ModuleResult("registry", "error")]
-        return PublishResult(append, tuple(results))
+            return [ModuleResult("registry", "error")]
+
+    # --- delivery-ledger: какие модули уже получили success -----------------
+
+    def _ledger_path(self, event: Mapping[str, Any]) -> Path | None:
+        identity = event_identity(event)
+        if identity is None:
+            return None
+        digest = hashlib.sha256(
+            json.dumps(list(identity), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        return Path(str(self.store.path) + ".delivery") / f"{digest}.json"
+
+    @contextmanager
+    def _delivery_ledger(self, event: Mapping[str, Any]) -> Iterator[dict[str, str]]:
+        """Side-файл ``received_by`` под flock: успешная доставка не повторяется.
+
+        Ошибка ledger не отменяет доставку: событие уходит всем модулям, как и
+        без ledger (худший случай — повторная доставка при дубликате).
+        """
+
+        identity = event_identity(event)
+        path = self._ledger_path(event)
+        handle = None
+        received: dict[str, str] = {}
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                handle = path.open("a+", encoding="utf-8")
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                handle.seek(0)
+                content = handle.read()
+                document = json.loads(content) if content.strip() else {}
+                recorded = document.get("received_by") if isinstance(document, dict) else None
+                if isinstance(recorded, dict):
+                    received = {str(name): str(status) for name, status in recorded.items()}
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"[bus] delivery ledger unavailable: {exc.__class__.__name__}",
+                    file=sys.stderr,
+                )
+                if handle is not None:
+                    handle.close()
+                    handle = None
+        snapshot = dict(received)
+        try:
+            yield received
+        finally:
+            if handle is not None:
+                try:
+                    if received != snapshot:
+                        handle.seek(0)
+                        handle.truncate()
+                        json.dump(
+                            {
+                                "identity": list(identity or ()),
+                                "received_by": received,
+                            },
+                            handle,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                        handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except OSError as exc:
+                    print(
+                        f"[bus] delivery ledger not persisted: {exc.__class__.__name__}",
+                        file=sys.stderr,
+                    )
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    handle.close()
 
     def publish_json(self, raw: str) -> PublishResult:
         try:

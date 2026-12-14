@@ -144,6 +144,51 @@ class SendRetryTest(unittest.TestCase):
                 self.assertNotIn(token, output)
                 self.assertNotIn(url, output)
 
+    def test_ok_false_response_is_not_delivered_and_body_is_not_logged(self) -> None:
+        rejected = {
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: token unit-test-token rejected",
+        }
+        stderr = io.StringIO()
+        with mock.patch.object(send, "send_message", return_value=rejected), \
+             redirect_stderr(stderr):
+            ok = send.send_with_retry("unit-test-token", "chat", "text")
+        self.assertFalse(ok)
+        self.assertIn("400", stderr.getvalue())
+        self.assertNotIn("Bad Request", stderr.getvalue())
+        self.assertNotIn("unit-test-token", stderr.getvalue())
+
+    def test_only_ok_true_counts_as_delivered(self) -> None:
+        for body in ({"ok": 1}, {"ok": "true"}, {}, []):
+            with self.subTest(body=body):
+                with mock.patch.object(send, "send_message", return_value=body), \
+                     redirect_stderr(io.StringIO()):
+                    self.assertFalse(send.send_with_retry("t", "c", "text", attempts=1))
+
+    def test_ok_false_429_waits_retry_after_then_succeeds(self) -> None:
+        limited = {"ok": False, "error_code": 429, "parameters": {"retry_after": 5}}
+        with mock.patch.object(send, "send_message", side_effect=[limited, {"ok": True}]) as mocked_send, \
+             mock.patch.object(send.time, "sleep") as sleep:
+            ok = send.send_with_retry("t", "c", "text")
+        self.assertTrue(ok)
+        self.assertEqual(mocked_send.call_count, 2)
+        sleep.assert_called_once_with(5)
+
+    def test_negative_retry_after_is_clamped_to_zero(self) -> None:
+        rate_limited = urllib.error.HTTPError(
+            "https://api.telegram.org/bot-token/sendMessage",
+            429,
+            "Too Many",
+            {},
+            io.BytesIO(b'{"parameters": {"retry_after": -5}}'),
+        )
+        with mock.patch.object(send, "send_message", side_effect=[rate_limited, {"ok": True}]), \
+             mock.patch.object(send.time, "sleep") as sleep:
+            ok = send.send_with_retry("t", "c", "text")
+        self.assertTrue(ok)
+        sleep.assert_called_once_with(0)
+
 
 class MainTest(unittest.TestCase):
     def test_missing_secrets_skips_without_network(self) -> None:
