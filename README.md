@@ -1,4 +1,4 @@
-# harness-integrations
+# fah-connection
 
 Интеграционный лист FAH: event-store, реестр модулей и downstream-коннекторы.
 Основная точка входа события — `connectors/telegram/send.py`; она вызывается
@@ -112,7 +112,7 @@ python3 -m fah_connection.modules --registry modules.json --health
    `module.yml` как отправную точку.
 2. Leaf реализует `entrypoint` и `healthcheck`, объявленные в манифесте, и
    публикует события из контракта выше.
-3. PR в `harness-integrations` добавляет или обновляет запись в
+3. PR в `fah-connection` добавляет или обновляет запись в
    `modules.json`. Core не меняется: ядро читает реестр и вызывает модули по
    их entrypoint.
 4. После merge запускается health-check. До успешной проверки новый модуль
@@ -144,7 +144,7 @@ python3 -m fah_connection.manifest module.yml --json
 
 Живая доставка требует настроенных `TELEGRAM_BOT_TOKEN` и
 `TELEGRAM_CHAT_ID` в secrets репозитория
-`free-autonomy-harness/harness-integrations`; эти значения нельзя хранить в
+`free-autonomy-harness/fah-connection`; эти значения нельзя хранить в
 `modules.json`, `data/events.jsonl`, коде или логах.
 
 ## Локальная проверка
