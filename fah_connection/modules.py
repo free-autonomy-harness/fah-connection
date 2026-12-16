@@ -28,7 +28,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .errors import ManifestError, RegistryValidationError
 from .executor import (
@@ -325,13 +325,23 @@ class ModuleRegistry:
         event: Mapping[str, Any],
         *,
         parent_env: Mapping[str, str] | None = None,
+        delivered: Iterable[str] = (),
     ) -> list[ModuleResult]:
-        """Вызвать подписчиков изолированно; ошибка одного не прерывает остальных."""
+        """Вызвать подписчиков изолированно; ошибка одного не прерывает остальных.
+
+        ``delivered`` — модули, которым это событие уже успешно доставлено в
+        прошлый раз (delivery-ledger шины): они не запускаются повторно, а в
+        результате восстанавливается их прежний успешный статус.
+        """
         source = os.environ if parent_env is None else parent_env
+        already_delivered = frozenset(delivered)
         results: list[ModuleResult] = []
         for entry in self.entries:
             module = entry.module
             if not self._subscribes(module, event):
+                continue
+            if module.name in already_delivered:
+                results.append(ModuleResult(module.name, "delivered"))
                 continue
             if not entry.effective_enabled:
                 results.append(ModuleResult(module.name, "disabled"))

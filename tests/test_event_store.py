@@ -1,10 +1,18 @@
 """Проверки JSONL event-store и канонического id события."""
 from __future__ import annotations
 
+import fcntl
+import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from fah_connection.event_store import (
     EventStore,
@@ -12,6 +20,8 @@ from fah_connection.event_store import (
     EventValidationError,
     normalize_event,
 )
+
+from support import ROOT
 
 
 class NormalizeEventTest(unittest.TestCase):
@@ -168,6 +178,137 @@ class EventStoreTest(unittest.TestCase):
         self.path.write_text("not-json\n", encoding="utf-8")
         with self.assertRaises(EventStoreError):
             self.store.read_events()
+        with self.assertRaises(EventStoreError):
+            self.store.append(self.payload)
+
+
+APPEND_SCRIPT = """\
+import sys
+
+from fah_connection.event_store import EventStore
+
+store = EventStore(sys.argv[1])
+prefix = sys.argv[2]
+for index in range(10):
+    store.append(
+        {"type": "publish_dispatched", "title": f"{prefix}-{index}", "source": "multiprocess"}
+    )
+"""
+
+READ_SCRIPT = """\
+import sys
+
+from fah_connection.event_store import EventStore
+
+print(len(EventStore(sys.argv[1]).read_events()), flush=True)
+"""
+
+
+class EventStoreDurabilityTest(unittest.TestCase):
+    """flock/fsync, read-during-append, recovery частичной строки и UTF-8."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.path = Path(self.tempdir.name) / "nested" / "events.jsonl"
+        self.store = EventStore(self.path)
+        self.payload = {
+            "type": "publish_dispatched",
+            "title": "published",
+            "id": "event-1",
+        }
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_concurrent_processes_append_without_corruption(self) -> None:
+        workers = [
+            subprocess.Popen(
+                [sys.executable, "-c", APPEND_SCRIPT, str(self.path), f"worker-{number}"],
+                cwd=str(ROOT),
+            )
+            for number in range(4)
+        ]
+        for worker in workers:
+            self.assertEqual(worker.wait(timeout=120), 0)
+        events = self.store.read_events()
+        self.assertEqual(len(events), 40)
+        self.assertEqual(len({event["id"] for event in events}), 40)
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            self.assertIsInstance(json.loads(line), dict)
+
+    def test_append_fsyncs_file_and_new_directory(self) -> None:
+        with mock.patch("fah_connection.event_store.os.fsync", wraps=os.fsync) as fsync:
+            self.store.append(self.payload)
+        # Минимум: fsync самого файла и fsync каталога после создания.
+        self.assertGreaterEqual(fsync.call_count, 2)
+        self.assertEqual(len(self.store.read_events()), 1)
+
+    def test_partial_last_line_is_quarantined_and_recovered(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch("fah_connection.event_store.os.fsync", wraps=os.fsync) as fsync, \
+             redirect_stderr(stderr):
+            result = self.store.append(self.payload)
+        self.assertTrue(result.appended)
+        # Карантин, truncate и append фиксируются на диск.
+        self.assertGreaterEqual(fsync.call_count, 3)
+        self.assertEqual(
+            [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
+        )
+        quarantine = Path(str(self.path) + ".quarantine")
+        self.assertEqual(quarantine.read_text(encoding="utf-8"), partial + "\n")
+        self.assertIn("partial last line", stderr.getvalue())
+
+    def test_complete_last_line_without_newline_gets_separator(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        self.path.write_text(kept, encoding="utf-8")
+        self.store.append(self.payload)
+        self.assertEqual(
+            [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
+        )
+        content = self.path.read_text(encoding="utf-8")
+        self.assertTrue(content.startswith(kept + "\n{"))
+        self.assertFalse((self.path.parent / "events.jsonl.quarantine").exists())
+
+    def test_read_waits_for_writer_lock(self) -> None:
+        self.store.append(self.payload)
+        with self.path.open("a+b") as writer:
+            fcntl.flock(writer.fileno(), fcntl.LOCK_EX)
+            try:
+                writer.write(b'{"type": "daily_digest", "title": "in-flight"')
+                writer.flush()
+                reader = subprocess.Popen(
+                    [sys.executable, "-c", READ_SCRIPT, str(self.path)],
+                    cwd=str(ROOT),
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    time.sleep(0.5)
+                    # LOCK_SH ждёт LOCK_EX: читатель не видит недописанную строку.
+                    self.assertIsNone(reader.poll(), "reader must block while writer holds LOCK_EX")
+                    writer.write(b', "id": "in-flight-1"}\n')
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                finally:
+                    fcntl.flock(writer.fileno(), fcntl.LOCK_UN)
+                stdout, _ = reader.communicate(timeout=60)
+                self.assertEqual(reader.returncode, 0)
+                self.assertEqual(stdout.strip(), "2")
+            finally:
+                fcntl.flock(writer.fileno(), fcntl.LOCK_UN)
+
+    def test_invalid_utf8_is_reported_as_event_store_error(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        self.path.write_bytes(b'{"type": "daily_digest", "title": "\xff\xfe"}\n')
+        with self.assertRaises(EventStoreError) as caught:
+            self.store.read_events()
+        self.assertNotIsInstance(caught.exception, UnicodeDecodeError)
+        self.assertIsInstance(caught.exception.__cause__, UnicodeDecodeError)
         with self.assertRaises(EventStoreError):
             self.store.append(self.payload)
 

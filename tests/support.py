@@ -64,6 +64,24 @@ print(f"stdout:{secret}")
 print(f"stderr:{secret}", file=sys.stderr)
 """
 
+# Падает при первом запуске и доставляет при повторном: проверка до-доставки.
+FLAKY_SCRIPT = """\
+import json
+import os
+import sys
+
+if "--healthcheck" in sys.argv[1:]:
+    raise SystemExit(0)
+raw = sys.stdin.read()
+if not os.path.exists("failed-once.marker"):
+    open("failed-once.marker", "w").close()
+    raise SystemExit(1)
+with open("record.jsonl", "a", encoding="utf-8") as handle:
+    event = json.loads(raw) if raw.strip() else {}
+    handle.write(json.dumps({"event": event}, ensure_ascii=False) + "\\n")
+raise SystemExit(0)
+"""
+
 
 def write_module(
     directory: str | Path,
