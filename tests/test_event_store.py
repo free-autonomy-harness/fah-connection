@@ -1,4 +1,4 @@
-"""Проверки JSONL event-store."""
+"""Проверки JSONL event-store и канонического id события."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ from fah_connection.event_store import (
 
 
 class NormalizeEventTest(unittest.TestCase):
-    def test_schema_defaults_and_whitelist(self) -> None:
+    def test_schema_defaults_whitelist_and_canonical_id(self) -> None:
         event = normalize_event(
             {
                 "type": " daily_digest ",
@@ -41,6 +41,39 @@ class NormalizeEventTest(unittest.TestCase):
             },
         )
         self.assertNotIn("must-not-be-stored", json.dumps(event))
+
+    def test_missing_id_is_derived_from_run_id(self) -> None:
+        event = normalize_event(
+            {"type": "daily_digest", "title": "daily", "run_id": "1001"},
+            received_at="2026-01-02T03:04:05.000Z",
+        )
+        self.assertEqual(event["id"], "run:1001:daily_digest")
+
+    def test_missing_id_and_run_id_use_canonical_sha256(self) -> None:
+        payload = {"type": "daily_digest", "title": "daily", "source": "daily"}
+        first = normalize_event(payload, received_at="2026-01-02T03:04:05.000Z")
+        second = normalize_event(payload, received_at="2026-01-03T00:00:00.000Z")
+        self.assertTrue(first["id"].startswith("sha256:"))
+        self.assertEqual(len(first["id"]), len("sha256:") + 64)
+        # received_at и прочие поля не входят в канонический id.
+        self.assertEqual(first["id"], second["id"])
+        changed = normalize_event(dict(payload, title="other"))
+        self.assertNotEqual(first["id"], changed["id"])
+
+    def test_known_secret_values_and_query_tokens_are_redacted(self) -> None:
+        event = normalize_event(
+            {
+                "type": "daily_digest",
+                "title": "daily",
+                "detail": "leaked super-secret-value",
+                "url": "https://example.com/cb?token=abc123&x=1",
+            },
+            secret_values=["super-secret-value"],
+            received_at="2026-01-02T03:04:05.000Z",
+        )
+        self.assertNotIn("super-secret-value", json.dumps(event))
+        self.assertEqual(event["detail"], "leaked ***")
+        self.assertEqual(event["url"], "https://example.com/cb?token=***&x=1")
 
     def test_invalid_payload_is_rejected(self) -> None:
         invalid = (
@@ -101,18 +134,26 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(repeated.event["title"], "published")
         self.assertEqual(len(self.store.read_events()), 1)
 
-    def test_run_id_is_fallback_identity_and_different_id_appends(self) -> None:
+    def test_run_id_is_fallback_identity_and_different_run_appends(self) -> None:
         without_id = dict(self.payload)
         del without_id["id"]
-        self.assertTrue(self.store.append(without_id).appended)
+        first = self.store.append(without_id)
+        self.assertTrue(first.appended)
+        self.assertEqual(first.event["id"], "run:run-1:publish_dispatched")
         self.assertFalse(self.store.append(without_id).appended)
         self.assertTrue(self.store.append(dict(without_id, run_id="run-2")).appended)
         self.assertEqual(len(self.store.read_events()), 2)
 
-    def test_event_without_identifier_can_append_but_cannot_be_deduplicated(self) -> None:
+    def test_event_without_identifier_is_deduplicated_by_canonical_id(self) -> None:
         payload = {"type": "daily_digest", "title": "one"}
-        self.assertTrue(self.store.append(payload).appended)
-        self.assertTrue(self.store.append(payload).appended)
+        first = self.store.append(payload)
+        second = self.store.append(dict(payload, detail=""))
+        self.assertTrue(first.appended)
+        self.assertFalse(second.appended)
+        self.assertEqual(first.event["id"], second.event["id"])
+        self.assertEqual(len(self.store.read_events()), 1)
+        # Разный контент — другое событие.
+        self.assertTrue(self.store.append(dict(payload, title="two")).appended)
         self.assertEqual(len(self.store.read_events()), 2)
 
     def test_invalid_payload_does_not_change_store(self) -> None:

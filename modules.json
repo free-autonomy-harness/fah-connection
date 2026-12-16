@@ -3,25 +3,20 @@
   "modules": [
     {
       "name": "console",
-      "kind": "ui",
-      "entrypoint": "fah_connection.console:consume",
-      "subscribe": ["*"],
-      "publish": [],
-      "required_secrets": [],
-      "healthcheck": "fah_connection.console:healthcheck",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "module.yml",
       "enabled": true
     },
     {
       "name": "telegram",
-      "kind": "connector",
-      "entrypoint": "connectors.telegram.send:deliver_event",
-      "subscribe": ["*"],
-      "publish": [],
-      "required_secrets": [
-        "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_CHAT_ID"
-      ],
-      "healthcheck": "connectors.telegram.send:healthcheck",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "connectors/telegram/module.yml",
+      "enabled": true
+    },
+    {
+      "name": "hello-export",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "modules/hello-export/module.yml",
       "enabled": true
     }
   ]

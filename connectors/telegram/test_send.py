@@ -150,13 +150,33 @@ class MainTest(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.dict(
             send.os.environ,
-            {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""},
+            {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": "", "EVENT_JSON": ""},
             clear=False,
-        ), mock.patch.object(send, "send_with_retry") as mocked_send, redirect_stderr(stderr):
+        ), mock.patch.object(send, "send_with_retry") as mocked_send, \
+             mock.patch.object(sys, "stdin", io.StringIO("")), redirect_stderr(stderr):
             self.assertEqual(send.main(), 0)
 
         mocked_send.assert_not_called()
         self.assertIn("skip", stderr.getvalue())
+
+    def test_healthcheck_mode_is_local(self) -> None:
+        with mock.patch.object(send, "healthcheck", return_value=True):
+            self.assertEqual(send.main(["--healthcheck"]), 0)
+        with mock.patch.object(send, "healthcheck", return_value=False):
+            self.assertEqual(send.main(["--healthcheck"]), 1)
+
+    def test_stdin_event_is_delivered_as_module(self) -> None:
+        event = {"type": "daily_digest", "title": "daily"}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+             mock.patch.object(send, "deliver_event", return_value=True) as deliver:
+            self.assertEqual(send.main([]), 0)
+        deliver.assert_called_once_with(event)
+
+    def test_stdin_event_skip_maps_to_exit_skipped(self) -> None:
+        event = {"type": "daily_digest", "title": "daily"}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+             mock.patch.object(send, "deliver_event", return_value=False):
+            self.assertEqual(send.main([]), send.EXIT_SKIPPED)
 
     def test_non_object_event_is_fail_soft(self) -> None:
         stderr = io.StringIO()
@@ -174,38 +194,13 @@ class MainTest(unittest.TestCase):
         mocked_send.assert_not_called()
         self.assertIn("skip", stderr.getvalue())
 
-    def test_valid_event_is_appended_before_telegram_delivery(self) -> None:
+    def test_valid_event_is_appended_before_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store_path = Path(directory) / "events.jsonl"
-            registry_path = Path(directory) / "modules.json"
-            registry_path.write_text(
-                json.dumps({
-                    "version": 1,
-                    "modules": [{
-                        "name": "telegram",
-                        "kind": "connector",
-                        "entrypoint": "connectors.telegram.send:deliver_event",
-                        "subscribe": ["*"],
-                        "publish": [],
-                        "required_secrets": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
-                        "healthcheck": "connectors.telegram.send:healthcheck",
-                        "enabled": True,
-                    }],
-                }),
-                encoding="utf-8",
-            )
-            observed: list[tuple[dict[str, object], int]] = []
-
-            def deliver(event: dict[str, object]) -> bool:
-                observed.append((event, len(EventStore(store_path).read_events())))
-                return True
-
             stderr = io.StringIO()
             with mock.patch.dict(
                 send.os.environ,
                 {
-                    "TELEGRAM_BOT_TOKEN": "unit-test-token",
-                    "TELEGRAM_CHAT_ID": "unit-test-chat",
                     "EVENT_JSON": json.dumps({
                         "type": "publish_dispatched",
                         "title": "published",
@@ -213,106 +208,38 @@ class MainTest(unittest.TestCase):
                         "source": "publish",
                     }),
                     "FAH_EVENT_STORE": str(store_path),
-                    "FAH_MODULES": str(registry_path),
+                    "FAH_MODULES": str(Path(directory) / "absent.json"),
                 },
                 clear=False,
-            ), mock.patch.object(send, "deliver_event", side_effect=deliver), redirect_stderr(stderr):
+            ), redirect_stderr(stderr):
                 self.assertEqual(send.main(), 0)
             stored = EventStore(store_path).read_events()
 
-        self.assertEqual(len(observed), 1)
-        event, lines_at_delivery = observed[0]
-        self.assertEqual(lines_at_delivery, 1)
-        self.assertEqual(event["id"], "publish-1")
-        self.assertEqual(event["source"], "publish")
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["id"], "publish-1")
         self.assertIn("appended", stderr.getvalue())
+        self.assertIn("[registry] invalid", stderr.getvalue())
 
-    def test_duplicate_event_id_is_not_dispatched_twice(self) -> None:
+    def test_duplicate_event_id_is_not_appended_twice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store_path = Path(directory) / "events.jsonl"
-            registry_path = Path(directory) / "modules.json"
-            registry_path.write_text(
-                json.dumps({
-                    "version": 1,
-                    "modules": [{
-                        "name": "telegram",
-                        "kind": "connector",
-                        "entrypoint": "connectors.telegram.send:deliver_event",
-                        "subscribe": ["*"],
-                        "publish": [],
-                        "required_secrets": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
-                        "healthcheck": "connectors.telegram.send:healthcheck",
-                        "enabled": True,
-                    }],
-                }),
-                encoding="utf-8",
-            )
-            deliver = mock.Mock(return_value=True)
             payload = {
                 "type": "publish_dispatched",
                 "title": "published",
                 "id": "publish-duplicate",
             }
             environment = {
-                "TELEGRAM_BOT_TOKEN": "unit-test-token",
-                "TELEGRAM_CHAT_ID": "unit-test-chat",
                 "EVENT_JSON": json.dumps(payload),
                 "FAH_EVENT_STORE": str(store_path),
-                "FAH_MODULES": str(registry_path),
+                "FAH_MODULES": str(Path(directory) / "absent.json"),
             }
             with mock.patch.dict(send.os.environ, environment, clear=False), \
-                 mock.patch.object(send, "deliver_event", deliver), redirect_stderr(io.StringIO()):
+                 redirect_stderr(io.StringIO()):
                 self.assertEqual(send.main(), 0)
                 self.assertEqual(send.main(), 0)
             stored = EventStore(store_path).read_events()
 
-        deliver.assert_called_once()
         self.assertEqual(len(stored), 1)
-
-    def test_disabled_telegram_does_not_block_event_store(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store_path = Path(directory) / "events.jsonl"
-            registry_path = Path(directory) / "modules.json"
-            registry_path.write_text(
-                json.dumps({
-                    "version": 1,
-                    "modules": [{
-                        "name": "telegram",
-                        "kind": "connector",
-                        "entrypoint": "connectors.telegram.send:deliver_event",
-                        "subscribe": ["*"],
-                        "publish": [],
-                        "required_secrets": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
-                        "healthcheck": "connectors.telegram.send:healthcheck",
-                        "enabled": False,
-                    }],
-                }),
-                encoding="utf-8",
-            )
-            deliver = mock.Mock(return_value=True)
-            with mock.patch.dict(
-                send.os.environ,
-                {
-                    "TELEGRAM_BOT_TOKEN": "unit-test-token",
-                    "TELEGRAM_CHAT_ID": "unit-test-chat",
-                    "EVENT_JSON": json.dumps({
-                        "type": "daily_digest",
-                        "title": "daily",
-                        "id": "daily-1",
-                    }),
-                    "FAH_EVENT_STORE": str(store_path),
-                    "FAH_MODULES": str(registry_path),
-                },
-                clear=False,
-            ), mock.patch.object(send, "deliver_event", deliver), redirect_stderr(io.StringIO()):
-                self.assertEqual(send.main(), 0)
-            stored = EventStore(store_path).read_events()
-
-        deliver.assert_not_called()
-        self.assertEqual(len(stored), 1)
-        self.assertEqual(stored[0]["id"], "daily-1")
 
     def test_secret_values_are_not_written_to_event_store(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

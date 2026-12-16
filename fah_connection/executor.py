@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Изолированное исполнение модулей шины: subprocess, таймаут, минимум env.
+
+Контракт (решение владельца 2026-12-14): модуль не импортируется в процесс
+шины. Каждый entrypoint и healthcheck запускается отдельным процессом с
+``cwd`` каталога модуля и таймаутом; в окружение попадают только базовые
+runtime-переменные и значения ``required_secrets`` этого модуля (не весь
+environ родителя). Любая ошибка модуля возвращается статусом и не поднимается
+в шину (fail-closed, остальные модули продолжают работу).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DISPATCH_TIMEOUT_SECONDS = 30.0
+HEALTHCHECK_TIMEOUT_SECONDS = 5.0
+# Код выхода entrypoint: consume вернул False (событие не доставлено, не ошибка).
+EXIT_SKIPPED = 3
+
+# Базовые переменные рантайма: без них не работает python/subprocess, и они
+# не содержат секретов. Всё остальное из environ родителя модулю не передаётся.
+BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR")
+
+
+@dataclass(frozen=True)
+class RunResult:
+    status: str  # delivered | skipped | timeout | error
+    stdout: str = ""
+    stderr: str = ""
+
+
+def base_env(module_dir: str | Path, parent: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Минимальное окружение процесса модуля без секретов."""
+    source = os.environ if parent is None else parent
+    env = {key: source[key] for key in BASE_ENV_KEYS if source.get(key)}
+    env.setdefault("PATH", os.defpath)
+    # Модуль ищет свой пакет и fah_connection, но не наследует PYTHONPATH родителя.
+    search_path = [str(Path(module_dir).resolve())]
+    if str(ROOT) not in search_path:
+        search_path.append(str(ROOT))
+    env["PYTHONPATH"] = os.pathsep.join(search_path)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def module_env(
+    module: Any,
+    module_dir: str | Path,
+    parent: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Окружение entrypoint: базовые переменные + только required_secrets."""
+    source = os.environ if parent is None else parent
+    env = base_env(module_dir, source)
+    for name in module.required_secrets:
+        value = source.get(name)
+        if value:
+            env[name] = value
+    return env
+
+
+def redact(text: str, secret_values: Iterable[str]) -> str:
+    """Убрать значения секретов из любого текста перед логированием."""
+    result = str(text)
+    for value in sorted({str(item) for item in secret_values if item}, key=len, reverse=True):
+        result = result.replace(value, "***")
+    return result
+
+
+def run_entrypoint(
+    module: Any,
+    module_dir: str | Path,
+    event: Mapping[str, Any],
+    *,
+    timeout: float | None = None,
+    parent_env: Mapping[str, str] | None = None,
+) -> RunResult:
+    """Запустить entrypoint-файл в изолированном процессе, событие — в stdin."""
+    if timeout is None:
+        timeout = DISPATCH_TIMEOUT_SECONDS
+    directory = Path(module_dir).resolve()
+    entrypoint = (directory / module.entrypoint).resolve()
+    if directory not in entrypoint.parents or not entrypoint.is_file():
+        return RunResult("error")
+    source = os.environ if parent_env is None else parent_env
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(entrypoint)],
+            cwd=directory,
+            env=module_env(module, directory, source),
+            input=json.dumps(dict(event), ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return RunResult("timeout")
+    except (OSError, ValueError):
+        return RunResult("error")
+    if completed.returncode == 0:
+        status = "delivered"
+    elif completed.returncode == EXIT_SKIPPED:
+        status = "skipped"
+    else:
+        status = "error"
+    return RunResult(status, completed.stdout or "", completed.stderr or "")
+
+
+def _http_healthy(target: Mapping[str, Any]) -> bool:
+    request = urllib.request.Request(str(target["url"]), method="GET")
+    with urllib.request.urlopen(
+        request, timeout=float(target.get("timeout_seconds", HEALTHCHECK_TIMEOUT_SECONDS))
+    ) as response:
+        return int(response.status) == int(target.get("expect_status", 200))
+
+
+def _tcp_healthy(target: Mapping[str, Any]) -> bool:
+    with socket.create_connection(
+        (str(target["host"]), int(target["port"])),
+        timeout=float(target.get("timeout_seconds", HEALTHCHECK_TIMEOUT_SECONDS)),
+    ):
+        return True
+
+
+def check_health(
+    module: Any,
+    module_dir: str | Path,
+    *,
+    timeout: float | None = None,
+    parent_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Выполнить healthcheck модуля без секретов в окружении. Fail-closed."""
+    if timeout is None:
+        timeout = HEALTHCHECK_TIMEOUT_SECONDS
+    directory = Path(module_dir).resolve()
+    target = module.healthcheck
+    kind = target.get("type") if isinstance(target, Mapping) else None
+    try:
+        if kind == "http":
+            return _http_healthy(target)
+        if kind == "tcp":
+            return _tcp_healthy(target)
+        env = base_env(directory, parent_env)
+        if "command" in target:
+            # Shell не используется: строка разбирается в argv, поэтому
+            # метасимволы (`;`, `|`, `>`, ...) становятся литеральными аргументами.
+            argv = shlex.split(str(target["command"]))
+            if not argv:
+                return False
+            completed = subprocess.run(
+                argv,
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        else:
+            completed = subprocess.run(
+                [str(item) for item in target["argv"]],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        return completed.returncode == 0
+    except (Exception, SystemExit):
+        # Текст исключения не логируем: healthcheck не имеет доступа к секретам,
+        # но URL/ошибка сети тоже не должны попадать в вывод шины.
+        return False
