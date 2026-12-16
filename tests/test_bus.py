@@ -4,10 +4,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from fah_connection import executor
@@ -302,6 +305,44 @@ class ModuleRegistryHealthTest(BusTestCase):
             "working": "healthy",
             "off": "disabled",
         })
+
+
+class ExecutorHealthcheckCommandTest(unittest.TestCase):
+    """Строковая command-healthcheck не выполняется через shell."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.directory = Path(self.tempdir.name)
+        (self.directory / "run.py").write_text(
+            "import sys\n"
+            "raise SystemExit(0 if sys.argv[1:] == ['--healthcheck'] else 1)\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_simple_command_string_still_works(self) -> None:
+        module = SimpleNamespace(
+            healthcheck={
+                "type": "command",
+                "command": f"{shlex.quote(sys.executable)} run.py --healthcheck",
+            }
+        )
+        self.assertTrue(executor.check_health(module, self.directory))
+
+    def test_shell_metacharacters_are_literal_arguments_not_commands(self) -> None:
+        pwned = self.directory / "pwned"
+        module = SimpleNamespace(
+            healthcheck={
+                "type": "command",
+                "command": (
+                    f"{shlex.quote(sys.executable)} run.py --healthcheck; touch {pwned}"
+                ),
+            }
+        )
+        self.assertFalse(executor.check_health(module, self.directory))
+        self.assertFalse(pwned.exists())
 
 
 if __name__ == "__main__":

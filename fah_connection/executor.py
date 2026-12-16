@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -151,9 +152,13 @@ def check_health(
             return _tcp_healthy(target)
         env = base_env(directory, parent_env)
         if "command" in target:
+            # Shell не используется: строка разбирается в argv, поэтому
+            # метасимволы (`;`, `|`, `>`, ...) становятся литеральными аргументами.
+            argv = shlex.split(str(target["command"]))
+            if not argv:
+                return False
             completed = subprocess.run(
-                str(target["command"]),
-                shell=True,
+                argv,
                 cwd=directory,
                 env=env,
                 capture_output=True,
