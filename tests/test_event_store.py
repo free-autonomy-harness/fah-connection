@@ -15,6 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 from fah_connection.event_store import (
+    EVENT_FIELDS,
+    SCHEMA,
     EventStore,
     EventStoreError,
     EventValidationError,
@@ -22,6 +24,8 @@ from fah_connection.event_store import (
 )
 
 from support import ROOT
+
+SCHEMA_PATH = ROOT / "fah_connection" / "event_store.schema.json"
 
 
 class NormalizeEventTest(unittest.TestCase):
@@ -40,6 +44,7 @@ class NormalizeEventTest(unittest.TestCase):
         self.assertEqual(
             event,
             {
+                "schema": "fah-event/v1",
                 "type": "daily_digest",
                 "title": "FAH daily",
                 "detail": "",
@@ -98,6 +103,64 @@ class NormalizeEventTest(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(EventValidationError):
                 normalize_event(payload)  # type: ignore[arg-type]
 
+    def test_schema_marker_is_emitted_and_foreign_schema_rejected(self) -> None:
+        event = normalize_event({"schema": SCHEMA, "type": "daily_digest", "title": "daily"})
+        self.assertEqual(event["schema"], SCHEMA)
+        for schema in ("fah-event/v2", "", 1):
+            with self.subTest(schema=schema), self.assertRaises(EventValidationError):
+                normalize_event(
+                    {"schema": schema, "type": "daily_digest", "title": "daily"}
+                )
+
+    def test_producer_id_and_numeric_run_id_are_preserved(self) -> None:
+        # GitHub Actions run id приходит числом: он обязан сохраниться строкой.
+        event = normalize_event(
+            {
+                "type": "publish_dispatched",
+                "title": "published",
+                "id": "publish-43",
+                "run_id": 48963025855,
+            }
+        )
+        self.assertEqual(event["id"], "publish-43")
+        self.assertEqual(event["run_id"], "48963025855")
+
+
+class EventContractSchemaTest(unittest.TestCase):
+    """Schema-зеркало не расходится с авторитетным валидатором."""
+
+    def setUp(self) -> None:
+        self.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    def test_schema_file_mirrors_validator_contract(self) -> None:
+        self.assertEqual(self.schema["$schema"], "http://json-schema.org/draft-07/schema#")
+        record = self.schema["definitions"]["eventRecord"]
+        self.assertFalse(record.get("additionalProperties", True))
+        self.assertEqual(set(record["properties"]), set(EVENT_FIELDS))
+        for field in ("schema", "type", "title", "id", "received_at"):
+            self.assertIn(field, record["required"])
+        self.assertEqual(record["properties"]["schema"]["const"], SCHEMA)
+        payload = self.schema["definitions"]["clientPayload"]
+        self.assertEqual(payload["required"], ["type", "title"])
+        self.assertIn("id", payload["properties"])
+        self.assertIn("run_id", payload["properties"])
+        dispatch = self.schema["definitions"]["harnessEventDispatch"]
+        self.assertEqual(dispatch["properties"]["event_type"]["const"], "harness-event")
+
+    def test_normalized_event_keys_are_the_schema_whitelist(self) -> None:
+        event = normalize_event(
+            {
+                "type": "daily_digest",
+                "title": "daily",
+                "detail": "done",
+                "url": "https://example.com/run/1",
+                "source": "daily",
+                "id": "event-1",
+                "run_id": 1001,
+            }
+        )
+        self.assertEqual(set(event), set(EVENT_FIELDS))
+
 
 class EventStoreTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -153,6 +216,27 @@ class EventStoreTest(unittest.TestCase):
         self.assertFalse(self.store.append(without_id).appended)
         self.assertTrue(self.store.append(dict(without_id, run_id="run-2")).appended)
         self.assertEqual(len(self.store.read_events()), 2)
+
+    def test_legacy_record_without_schema_stays_readable_and_dedupes(self) -> None:
+        # Записи старого writer'а (без schema) не переписываются и не ломают дедуп.
+        legacy = {
+            "type": "daily_digest",
+            "title": "daily",
+            "detail": "",
+            "url": "",
+            "received_at": "2026-01-02T03:04:05.000Z",
+            "source": "daily",
+            "id": "run:1001:daily_digest",
+            "run_id": "1001",
+        }
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        repeated = self.store.append(
+            {"type": "daily_digest", "title": "daily", "source": "daily", "run_id": "1001"}
+        )
+        self.assertFalse(repeated.appended)
+        self.assertEqual(repeated.event, legacy)
+        self.assertEqual(self.store.read_events(), [legacy])
 
     def test_event_without_identifier_is_deduplicated_by_canonical_id(self) -> None:
         payload = {"type": "daily_digest", "title": "one"}

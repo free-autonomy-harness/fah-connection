@@ -87,6 +87,7 @@ class RepositoryDispatchIntegrationTest(unittest.TestCase):
         self.assertEqual(
             stored[0],
             {
+                "schema": "fah-event/v1",
                 "type": "publish_dispatched",
                 "title": "[fain] #43",
                 "detail": "success via minimax",
