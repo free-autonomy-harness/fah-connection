@@ -1,0 +1,333 @@
+"""Изолированный unit-test suite для fah_connection.executor."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from fah_connection import executor
+
+
+def _make_module(
+    *,
+    entrypoint: str = "run.py",
+    required_secrets: tuple[str, ...] = (),
+    healthcheck: dict | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        entrypoint=entrypoint,
+        required_secrets=required_secrets,
+        healthcheck=healthcheck or {"type": "command", "argv": [sys.executable, "-c", "pass"]},
+    )
+
+
+class EnvTests(unittest.TestCase):
+    def test_base_env_filters_parent_and_sets_python_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            module_dir = Path(tmpdir) / "mod"
+            module_dir.mkdir()
+            parent = {
+                "PATH": "/usr/local/bin:/usr/bin",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "TZ": "UTC",
+                "TMPDIR": "/tmp",
+                "PYTHONPATH": "/evil/parent/path",
+                "AWS_SECRET_ACCESS_KEY": "super-secret",
+                "GITHUB_TOKEN": "ghp_secret",
+                "EMPTY_VAR": "",
+            }
+
+            env = executor.base_env(module_dir, parent)
+
+            self.assertEqual(env["PATH"], "/usr/local/bin:/usr/bin")
+            self.assertEqual(env["LANG"], "C.UTF-8")
+            self.assertEqual(env["LC_ALL"], "C.UTF-8")
+            self.assertEqual(env["TZ"], "UTC")
+            self.assertEqual(env["TMPDIR"], "/tmp")
+            self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+            self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+            self.assertNotIn("GITHUB_TOKEN", env)
+            self.assertEqual(
+                env["PYTHONPATH"].split(os.pathsep),
+                [str(module_dir.resolve()), str(executor.ROOT)],
+            )
+
+    def test_base_env_defaults_path_and_avoids_duplicate_root(self) -> None:
+        env = executor.base_env(executor.ROOT, {"PYTHONPATH": "/ignored"})
+        self.assertEqual(env["PATH"], os.defpath)
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(env["PYTHONPATH"].split(os.pathsep), [str(executor.ROOT)])
+
+    def test_module_env_passes_only_non_empty_required_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            module_dir = Path(tmpdir)
+            module = _make_module(required_secrets=("ALLOWED_TOKEN", "EMPTY_TOKEN", "MISSING_TOKEN"))
+            parent = {
+                "PATH": "/usr/bin",
+                "PYTHONPATH": "/parent/pythonpath",
+                "ALLOWED_TOKEN": "secret-123",
+                "EMPTY_TOKEN": "",
+                "OTHER_SECRET": "must-not-leak",
+            }
+
+            env = executor.module_env(module, module_dir, parent)
+
+            self.assertEqual(env["ALLOWED_TOKEN"], "secret-123")
+            self.assertNotIn("EMPTY_TOKEN", env)
+            self.assertNotIn("MISSING_TOKEN", env)
+            self.assertNotIn("OTHER_SECRET", env)
+            self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+            self.assertNotIn("/parent/pythonpath", env["PYTHONPATH"].split(os.pathsep))
+
+
+class RedactTests(unittest.TestCase):
+    def test_redact_longest_first_prevents_prefix_leak(self) -> None:
+        text = "token=abcdef and short=abc and again=abcdef"
+        redacted = executor.redact(text, ["abc", "abcdef"])
+        self.assertEqual(redacted, "token=*** and short=*** and again=***")
+        self.assertNotIn("def", redacted)
+        self.assertNotIn("abc", redacted)
+
+    def test_redact_ignores_empty_values_and_handles_duplicates(self) -> None:
+        text = "hello secret world"
+        self.assertEqual(executor.redact(text, ["", "secret", "secret"]), "hello *** world")
+        self.assertEqual(executor.redact(text, ["", ""]), text)
+
+
+class RunEntrypointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.module_dir = Path(self.tempdir.name) / "mod"
+        self.module_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def _write_script(self, name: str, content: str) -> Path:
+        path = self.module_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_run_entrypoint_delivered_and_passes_json_stdin_and_filtered_env(self) -> None:
+        self._write_script(
+            "run.py",
+            (
+                "import json, os, sys\n"
+                "payload = json.loads(sys.stdin.read())\n"
+                "print(json.dumps({'event': payload, 'allowed': os.environ.get('ALLOWED'), "
+                "'forbidden': os.environ.get('FORBIDDEN'), 'io': os.environ.get('PYTHONIOENCODING')}, "
+                "ensure_ascii=False))\n"
+            ),
+        )
+        module = _make_module(required_secrets=("ALLOWED",))
+        event = {"type": "daily_digest", "title": "Привет, мир"}
+        parent_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "ALLOWED": "ok-secret",
+            "FORBIDDEN": "nope-secret",
+            "PYTHONPATH": "/bad/path",
+        }
+
+        result = executor.run_entrypoint(module, self.module_dir, event, parent_env=parent_env)
+
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(result.stderr, "")
+        output = json.loads(result.stdout)
+        self.assertEqual(output["event"], event)
+        self.assertEqual(output["allowed"], "ok-secret")
+        self.assertIsNone(output["forbidden"])
+        self.assertEqual(output["io"], "utf-8")
+
+    def test_run_entrypoint_exit_skipped_returns_skipped(self) -> None:
+        self._write_script(
+            "run.py",
+            f"import sys\nprint('skipping')\nsys.exit({executor.EXIT_SKIPPED})\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        self.assertEqual(result.status, "skipped")
+        self.assertIn("skipping", result.stdout)
+
+    def test_run_entrypoint_nonzero_exit_returns_error(self) -> None:
+        self._write_script(
+            "run.py",
+            "import sys\nprint('err', file=sys.stderr)\nsys.exit(2)\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        self.assertEqual(result.status, "error")
+        self.assertIn("err", result.stderr)
+
+    def test_run_entrypoint_timeout_returns_timeout(self) -> None:
+        self._write_script("run.py", "import time\ntime.sleep(5)\n")
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=0.05)
+        self.assertEqual(result.status, "timeout")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+
+    def test_run_entrypoint_rejects_path_traversal_and_missing_file(self) -> None:
+        outside = Path(self.tempdir.name) / "outside.py"
+        outside.write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+        traversal_module = _make_module(entrypoint="../outside.py")
+        missing_module = _make_module(entrypoint="does_not_exist.py")
+        dir_module = _make_module(entrypoint="subdir")
+        (self.module_dir / "subdir").mkdir()
+
+        with mock.patch("fah_connection.executor.subprocess.run") as mock_run:
+            self.assertEqual(
+                executor.run_entrypoint(traversal_module, self.module_dir, {}).status, "error"
+            )
+            self.assertEqual(
+                executor.run_entrypoint(missing_module, self.module_dir, {}).status, "error"
+            )
+            self.assertEqual(
+                executor.run_entrypoint(dir_module, self.module_dir, {}).status, "error"
+            )
+            mock_run.assert_not_called()
+
+    def test_run_entrypoint_oserror_returns_error(self) -> None:
+        self._write_script("run.py", "pass\n")
+        module = _make_module()
+        with mock.patch(
+            "fah_connection.executor.subprocess.run", side_effect=OSError("spawn failed")
+        ):
+            result = executor.run_entrypoint(module, self.module_dir, {})
+        self.assertEqual(result.status, "error")
+
+
+class CheckHealthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.module_dir = Path(self.tempdir.name)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_check_health_http_200_vs_non_200(self) -> None:
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.status = 200
+
+        bad_resp = mock.MagicMock()
+        bad_resp.__enter__.return_value = bad_resp
+        bad_resp.status = 503
+
+        module = _make_module(
+            healthcheck={"type": "http", "url": "http://127.0.0.1:8080/health", "timeout_seconds": 1.5}
+        )
+
+        with mock.patch("fah_connection.executor.urllib.request.urlopen", return_value=ok_resp) as m:
+            self.assertTrue(executor.check_health(module, self.module_dir))
+            self.assertEqual(m.call_args.kwargs["timeout"], 1.5)
+
+        with mock.patch("fah_connection.executor.urllib.request.urlopen", return_value=bad_resp):
+            self.assertFalse(executor.check_health(module, self.module_dir))
+
+        custom_module = _make_module(
+            healthcheck={"type": "http", "url": "http://127.0.0.1:8080/health", "expect_status": 204}
+        )
+        custom_resp = mock.MagicMock()
+        custom_resp.__enter__.return_value = custom_resp
+        custom_resp.status = 204
+        with mock.patch("fah_connection.executor.urllib.request.urlopen", return_value=custom_resp):
+            self.assertTrue(executor.check_health(custom_module, self.module_dir))
+
+    def test_check_health_tcp_success_and_failure(self) -> None:
+        module = _make_module(
+            healthcheck={"type": "tcp", "host": "127.0.0.1", "port": 9000, "timeout_seconds": 2.0}
+        )
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+
+        with mock.patch("fah_connection.executor.socket.create_connection", return_value=conn) as m:
+            self.assertTrue(executor.check_health(module, self.module_dir))
+            m.assert_called_once_with(("127.0.0.1", 9000), timeout=2.0)
+
+        with mock.patch(
+            "fah_connection.executor.socket.create_connection",
+            side_effect=OSError("connection refused secret-detail"),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertFalse(executor.check_health(module, self.module_dir))
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(), "")
+
+    def test_check_health_command_empty_returns_false(self) -> None:
+        for cmd in ("", "   \t  "):
+            module = _make_module(healthcheck={"type": "command", "command": cmd})
+            with mock.patch("fah_connection.executor.subprocess.run") as mock_run:
+                self.assertFalse(executor.check_health(module, self.module_dir))
+                mock_run.assert_not_called()
+
+    def test_check_health_command_passes_shell_metacharacters_literally_without_shell(self) -> None:
+        marker = self.module_dir / "pwned.txt"
+        cmd = f"{sys.executable} -c 'import sys; assert sys.argv[1:] == [\";\", \"|\", \">\", \"{marker}\"]' ; | > {marker}"
+        module = _make_module(healthcheck={"type": "command", "command": cmd})
+
+        with mock.patch("fah_connection.executor.subprocess.run", wraps=subprocess.run) as spy_run:
+            self.assertTrue(executor.check_health(module, self.module_dir))
+            self.assertNotIn("shell", spy_run.call_args.kwargs)
+        self.assertFalse(marker.exists())
+
+    def test_check_health_argv_runs_with_base_env_without_secrets(self) -> None:
+        module = _make_module(
+            required_secrets=("MY_SECRET",),
+            healthcheck={
+                "type": "argv",
+                "argv": [sys.executable, "-c", "import os, sys; sys.exit(0 if 'MY_SECRET' not in os.environ else 1)"],
+            },
+        )
+        parent_env = {"PATH": os.environ.get("PATH", os.defpath), "MY_SECRET": "top-secret"}
+        self.assertTrue(executor.check_health(module, self.module_dir, parent_env=parent_env))
+
+        failing = _make_module(
+            healthcheck={"type": "argv", "argv": [sys.executable, "-c", "import sys; sys.exit(1)"]}
+        )
+        self.assertFalse(executor.check_health(failing, self.module_dir))
+
+    def test_check_health_fail_closed_on_exceptions_without_leaking_error_text(self) -> None:
+        cases = [
+            _make_module(healthcheck={"type": "http", "url": "http://127.0.0.1/x"}),
+            _make_module(healthcheck={"type": "command", "command": "unclosed 'quote"}),
+            _make_module(healthcheck={"type": "argv"}),
+            SimpleNamespace(entrypoint="run.py", required_secrets=(), healthcheck=None),
+        ]
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with mock.patch(
+                "fah_connection.executor.urllib.request.urlopen",
+                side_effect=RuntimeError("sensitive-http-error-text"),
+            ):
+                self.assertFalse(executor.check_health(cases[0], self.module_dir))
+
+            for mod in cases[1:]:
+                self.assertFalse(executor.check_health(mod, self.module_dir))
+
+            sysexit_mod = _make_module(healthcheck={"type": "http", "url": "http://127.0.0.1/x"})
+            with mock.patch(
+                "fah_connection.executor.urllib.request.urlopen",
+                side_effect=SystemExit("sensitive-sysexit"),
+            ):
+                self.assertFalse(executor.check_health(sysexit_mod, self.module_dir))
+
+            timeout_mod = _make_module(
+                healthcheck={"type": "argv", "argv": [sys.executable, "-c", "import time; time.sleep(5)"]}
+            )
+            self.assertFalse(executor.check_health(timeout_mod, self.module_dir, timeout=0.05))
+
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")
