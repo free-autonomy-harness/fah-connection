@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Нормализация событий и идемпотентный append в JSONL event-store."""
+"""Нормализация событий и идемпотентный append в JSONL event-store.
+
+Контракт записи — ``fah-event/v1`` (тот же маркер, что у ``scripts/event_store.py``
+ядра): whitelist полей, ``id``/``run_id`` продюсера либо канонический id.
+Машиночитаемое зеркало контракта — ``event_store.schema.json`` рядом с файлом.
+"""
 from __future__ import annotations
 
 import fcntl
@@ -13,6 +18,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+# Версия контракта события: тот же маркер, что пишет scripts/event_store.py ядра.
+# Схема-зеркало для внешних инструментов: fah_connection/event_store.schema.json.
+SCHEMA = "fah-event/v1"
+# Поля сохранённого события (whitelist контракта fah-event/v1).
+EVENT_FIELDS = (
+    "schema",
+    "id",
+    "run_id",
+    "type",
+    "title",
+    "detail",
+    "url",
+    "source",
+    "received_at",
+)
 # Поля, из которых выводится канонический id события без id/run_id.
 _IDENTITY_FIELDS = ("type", "title", "detail", "url", "source")
 # Секреты в свободном тексте: значения известных секретов и типовые паттерны.
@@ -124,7 +144,12 @@ def normalize_event(
 
     if not isinstance(payload, Mapping):
         raise EventValidationError("payload must be a JSON object")
+    # Продюсер может не слать schema (легаси/короткий payload), но чужую
+    # версию контракта принимать нельзя: иначе в store попадут несовместимые записи.
+    if payload.get("schema") not in (None, SCHEMA):
+        raise EventValidationError(f"schema must be {SCHEMA}")
     event: dict[str, Any] = {
+        "schema": SCHEMA,
         "type": _required_text(payload, "type"),
         "title": _required_text(payload, "title"),
         "detail": _optional_text(payload, "detail"),
