@@ -1,0 +1,9 @@
+{
+  "type": "agent_failed",
+  "title": "agent failed: retry limit",
+  "detail": "3 attempts exhausted",
+  "url": "https://example.com/runs/42",
+  "source": "harness",
+  "id": "example-agent-failed",
+  "run_id": "42"
+}
