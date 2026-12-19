@@ -300,7 +300,11 @@ class ModuleRegistry:
 
     @staticmethod
     def _secret_values(module: Module, parent_env: Mapping[str, str]) -> tuple[str, ...]:
-        return tuple(parent_env[name] for name in module.required_secrets if parent_env.get(name))
+        return tuple(
+            parent_env[name]
+            for name in module.required_secrets
+            if parent_env.get(name, "").strip()
+        )
 
     @staticmethod
     def _missing_secrets(module: Module, parent_env: Mapping[str, str]) -> tuple[str, ...]:
@@ -340,30 +344,49 @@ class ModuleRegistry:
             module = entry.module
             if not self._subscribes(module, event):
                 continue
-            if module.name in already_delivered:
-                results.append(ModuleResult(module.name, "delivered"))
-                continue
-            if not entry.effective_enabled:
-                results.append(ModuleResult(module.name, "disabled"))
-                continue
-            if self._missing_secrets(module, source):
-                results.append(ModuleResult(module.name, "missing-secrets"))
-                continue
-            if not check_health(module, entry.module_dir, parent_env=source):
-                results.append(ModuleResult(module.name, "unhealthy"))
-                continue
-            run = run_entrypoint(module, entry.module_dir, event, parent_env=source)
-            secrets = self._secret_values(module, source)
-            if run.stdout:
-                print(redact(run.stdout, secrets), end="" if run.stdout.endswith("\n") else "\n")
-            if run.stderr:
-                print(
-                    redact(run.stderr, secrets),
-                    end="" if run.stderr.endswith("\n") else "\n",
-                    file=sys.stderr,
+            try:
+                results.append(
+                    self._dispatch_one(
+                        entry,
+                        event,
+                        source=source,
+                        already_delivered=already_delivered,
+                    )
                 )
-            results.append(ModuleResult(module.name, run.status))
+            except (Exception, SystemExit):
+                # Изоляция: сбой в обработке одного модуля не прерывает
+                # доставку остальным и не поднимается в шину.
+                results.append(ModuleResult(module.name, "error"))
         return results
+
+    def _dispatch_one(
+        self,
+        entry: RegistryEntry,
+        event: Mapping[str, Any],
+        *,
+        source: Mapping[str, str],
+        already_delivered: frozenset[str],
+    ) -> ModuleResult:
+        module = entry.module
+        if module.name in already_delivered:
+            return ModuleResult(module.name, "delivered")
+        if not entry.effective_enabled:
+            return ModuleResult(module.name, "disabled")
+        if self._missing_secrets(module, source):
+            return ModuleResult(module.name, "missing-secrets")
+        if not check_health(module, entry.module_dir, parent_env=source):
+            return ModuleResult(module.name, "unhealthy")
+        run = run_entrypoint(module, entry.module_dir, event, parent_env=source)
+        secrets = self._secret_values(module, source)
+        if run.stdout:
+            print(redact(run.stdout, secrets), end="" if run.stdout.endswith("\n") else "\n")
+        if run.stderr:
+            print(
+                redact(run.stderr, secrets),
+                end="" if run.stderr.endswith("\n") else "\n",
+                file=sys.stderr,
+            )
+        return ModuleResult(module.name, run.status)
 
 
 def load_registry(path: str | os.PathLike[str] | None = None) -> ModuleRegistry:

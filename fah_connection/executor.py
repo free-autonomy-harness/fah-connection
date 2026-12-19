@@ -101,6 +101,8 @@ def run_entrypoint(
             input=json.dumps(dict(event), ensure_ascii=False),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -161,8 +163,11 @@ def check_health(
                 argv,
                 cwd=directory,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
         else:
@@ -170,8 +175,11 @@ def check_health(
                 [str(item) for item in target["argv"]],
                 cwd=directory,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
         return completed.returncode == 0
