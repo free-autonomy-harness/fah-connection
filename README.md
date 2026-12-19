@@ -20,6 +20,7 @@ modules/hello-export/
 fah_connection/
   bus.py                         # store-first publish + dispatch
   event_store.py                 # нормализация, канонический id, JSONL append
+  event_store.schema.json        # машиночитаемое зеркало контракта fah-event/v1
   manifest.py                    # строгая валидация module.yml
   modules.py                     # валидация modules.json + изоляция модулей
   executor.py                    # subprocess, таймаут, минимальный env
@@ -34,10 +35,15 @@ data/events.jsonl                # event-store (append-only JSONL)
 - `type` — обязательный тип события, например `daily_digest` или
   `publish_dispatched`;
 - `title` — обязательный короткий заголовок;
+- `schema` — необязательный маркер контракта `fah-event/v1`; чужая версия
+  отклоняется (`EventValidationError`);
 - `detail` — необязательное описание (в хранилище сохраняется как пустая строка);
 - `url` — необязательная ссылка (аналогично `detail`);
 - `id` — необязательный идентификатор события;
-- `run_id` — необязательный идентификатор запуска;
+- `run_id` — необязательный идентификатор запуска: **положительное целое**
+  (JSON number или decimal string). Значение приводится к канонической
+  десятичной строке без ведущих нулей; `"abc"`, дробное, отрицательное, ноль
+  и bool отклоняются (`EventValidationError`);
 - `source` — необязательный источник события, например `daily` или `publish`.
 
 Пример запроса `repository_dispatch`:
@@ -51,7 +57,7 @@ data/events.jsonl                # event-store (append-only JSONL)
     "detail": "success via minimax",
     "url": "https://example.com/run/43",
     "id": "publish-43",
-    "run_id": "run-43",
+    "run_id": "43",
     "source": "publish"
   }
 }
@@ -61,10 +67,11 @@ data/events.jsonl                # event-store (append-only JSONL)
 
 `fah_connection.event_store.EventStore` валидирует payload и сохраняет только
 разрешённые поля в `data/events.jsonl`. Каждая строка файла — отдельный JSON
-объект со схемой:
+объект формата `fah-event/v1`:
 
 ```json
 {
+  "schema": "fah-event/v1",
   "type": "publish_dispatched",
   "title": "[fain] #43",
   "detail": "success via minimax",
@@ -72,9 +79,19 @@ data/events.jsonl                # event-store (append-only JSONL)
   "received_at": "2026-01-02T03:04:05.000Z",
   "source": "publish",
   "id": "publish-43",
-  "run_id": "run-43"
+  "run_id": "43"
 }
 ```
+
+- `received_at` — метка записи, строгий ISO-8601 UTC с суффиксом `Z`
+  (`2026-01-02T03:04:05Z`, дробная часть 1–6 цифр). Формат проверяется и при
+  записи, и при чтении: мусорная строка — `EventValidationError` на записи и
+  `EventStoreError` на чтении.
+- `run_id` хранится нормализованным: положительное целое в виде десятичной
+  строки без ведущих нулей.
+- Исторические записи старого writer'а (без `schema`, `id` и/или
+  `received_at`) остаются читаемыми: отсутствие этих полей не ошибка, но
+  присутствующий `received_at` обязан быть валидным.
 
 Идентификатор события канонический (как `event_store._event_id` в core):
 
@@ -84,7 +101,10 @@ data/events.jsonl                # event-store (append-only JSONL)
   `{type, title, detail, url, source}` (`received_at` не входит).
 
 Поэтому повтор события без `id`/`run_id` дедуплицируется: тот же контент даёт
-тот же `sha256`, а разные события — разный. Доступ к файлу защищён flock:
+тот же `sha256`, а разные события — разный. Legacy-запись без `id` получает
+стабильный производный ключ из `run_id`+event+`received_at`+payload-hash: она не
+схлопывается с другим legacy-событием, но повтор той же записи считается тем же
+событием (в том числе для delivery-ledger). Доступ к файлу защищён flock:
 читатели (`read_events`) держат `LOCK_SH`, а проверка идентификатора и append
 идут под `LOCK_EX`. Перед append проверяется завершающий newline (недостающий
 разделитель дописывается), а незавершённая последняя строка после сбоя
@@ -93,6 +113,10 @@ data/events.jsonl                # event-store (append-only JSONL)
 а некорректный UTF-8/JSONL отдаётся как `EventStoreError`. Некорректный
 payload не изменяет store; лишние поля и значения секретов в JSONL не
 сохраняются.
+
+Машиночитаемое зеркало контракта — `fah_connection/event_store.schema.json`:
+`harnessEventDispatch` (тело dispatch), `eventRecord` (нормализованная строка) и
+`legacyEventRecord` (историческая строка старого writer'а).
 
 Шина работает в порядке store-first: `EventBus.publish()` сначала завершает
 append, затем читает сохранённый объект обратно (если read-back упал, наружу

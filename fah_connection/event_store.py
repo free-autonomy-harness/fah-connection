@@ -35,11 +35,18 @@ EVENT_FIELDS = (
 )
 # Поля, из которых выводится канонический id события без id/run_id.
 _IDENTITY_FIELDS = ("type", "title", "detail", "url", "source")
+# Поля legacy-записи для стабильного производного ключа дедупа (run_id+event+ts).
+_LEGACY_IDENTITY_FIELDS = ("run_id", "type", "title", "detail", "url", "source", "received_at")
 # Секреты в свободном тексте: значения известных секретов и типовые паттерны.
 _SECRET_QUERY = re.compile(
     r"(?i)([?&](?:api_?key|token|access_token|secret|password|key)=)[^&#\s]+"
 )
 _BEARER = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+# received_at: строгий ISO-8601 UTC с суффиксом Z (та же форма в schema-зеркале).
+_RECEIVED_AT = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$"
+)
+_DECIMAL_INTEGER = re.compile(r"^[0-9]+$")
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STORE_PATH = ROOT / "data" / "events.jsonl"
@@ -95,6 +102,53 @@ def _optional_identifier(payload: Mapping[str, Any], field: str) -> str | None:
     return normalized
 
 
+def _positive_integer(payload: Mapping[str, Any], field: str) -> str | None:
+    """run_id по канону: положительное целое (number или decimal string → int).
+
+    Одно правило для кода, схемы и README: ``"abc"``, дробное, отрицательное,
+    ноль и bool отклоняются; значение приводится к канонической десятичной
+    строке без ведущих нулей.
+    """
+
+    value = payload.get(field)
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise EventValidationError(f"{field} must be a positive integer")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if not _DECIMAL_INTEGER.fullmatch(text):
+            raise EventValidationError(f"{field} must be a positive integer")
+        number = int(text)
+    else:
+        raise EventValidationError(f"{field} must be a positive integer")
+    if number <= 0:
+        raise EventValidationError(f"{field} must be a positive integer")
+    return str(number)
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _validate_received_at(value: Any) -> str:
+    """Строгий ISO-8601 UTC ``…Z``: форма и реальная дата/время."""
+
+    text = str(value).strip()
+    if not _RECEIVED_AT.fullmatch(text):
+        raise EventValidationError("received_at must be ISO-8601 UTC ending with Z")
+    base, _, _fraction = text[:-1].partition(".")
+    try:
+        datetime.strptime(base, "%Y-%m-%dT%H:%M:%S")
+    except ValueError as exc:
+        raise EventValidationError("received_at is not a valid UTC timestamp") from exc
+    return text
+
+
 def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
     """Удалить известные значения секретов и типовые токены из текста."""
     text = str(value)
@@ -114,6 +168,33 @@ def _redact(value: Any, secret_values: Iterable[str]) -> Any:
     return value
 
 
+def _canonical_json(fields: Iterable[str], event: Mapping[str, Any]) -> str:
+    return json.dumps(
+        {key: event.get(key) for key in fields},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _digest(fields: Iterable[str], event: Mapping[str, Any]) -> str:
+    return "sha256:" + hashlib.sha256(
+        _canonical_json(fields, event).encode("utf-8")
+    ).hexdigest()
+
+
+def _legacy_identity(event: Mapping[str, Any]) -> str:
+    """Стабильный производный ключ legacy-записи без id: run_id+event+ts+payload."""
+
+    return _digest(_LEGACY_IDENTITY_FIELDS, event)
+
+
+def _content_identity(event: Mapping[str, Any]) -> str:
+    """Ключ содержимого события без id/run_id/received_at (канонический sha256)."""
+
+    return _digest(_IDENTITY_FIELDS, event)
+
+
 def _event_id(event: Mapping[str, Any]) -> str:
     """Канонический id события (как в core event_store._event_id).
 
@@ -124,13 +205,7 @@ def _event_id(event: Mapping[str, Any]) -> str:
     run_id = str(event.get("run_id") or "").strip()
     if run_id:
         return f"run:{run_id}:{event.get('type', '')}"
-    canonical = json.dumps(
-        {key: event.get(key) for key in _IDENTITY_FIELDS},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _content_identity(event)
 
 
 def normalize_event(
@@ -154,14 +229,17 @@ def normalize_event(
         "title": _required_text(payload, "title"),
         "detail": _optional_text(payload, "detail"),
         "url": _optional_text(payload, "url"),
-        "received_at": received_at
-        or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "received_at": _validate_received_at(
+            _utcnow() if received_at is None else received_at
+        ),
         "source": _optional_text(payload, "source", source) or source,
     }
-    for field in ("id", "run_id"):
-        value = _optional_identifier(payload, field)
-        if value is not None:
-            event[field] = value
+    producer_id = _optional_identifier(payload, "id")
+    if producer_id is not None:
+        event["id"] = producer_id
+    run_id = _positive_integer(payload, "run_id")
+    if run_id is not None:
+        event["run_id"] = run_id
     # Секреты вычищаются до вывода id: в store/export не остаётся их значений.
     event = _redact(event, secret_values)
     # Если продюсер не прислал идентификатор, выводим канонический id сами:
@@ -170,14 +248,34 @@ def normalize_event(
     return event
 
 
-def event_identity(event: Mapping[str, Any]) -> tuple[str, str] | None:
-    """Канонический event id: id, либо run_id (совместимость со старым store)."""
+def event_identity(event: Mapping[str, Any]) -> tuple[str, str]:
+    """Канонический event id: id, run_id+type, либо стабильный legacy-ключ.
+
+    Legacy-записи без id не считаются одним и тем же событием только потому,
+    что у них нет идентификатора: ключ выводится из run_id+event+ts+payload.
+    """
 
     if event.get("id") not in (None, ""):
         return ("id", str(event["id"]))
     if event.get("run_id") not in (None, ""):
-        return ("run_id", str(event["run_id"]))
-    return None
+        return ("run_id", f"{event['run_id']}:{event.get('type', '')}")
+    return ("legacy", _legacy_identity(event))
+
+
+def _same_event(candidate: Mapping[str, Any], existing: Mapping[str, Any]) -> bool:
+    """Одинаковое ли событие (дедуп append), включая legacy-строки без id."""
+
+    if event_identity(candidate) == event_identity(existing):
+        return True
+    if existing.get("id") not in (None, ""):
+        return False
+    # Legacy-запись без id против нормализованной: тот же run+type. Записи с
+    # разным run или разным типом остаются разными событиями.
+    candidate_run = str(candidate.get("run_id") or "")
+    existing_run = str(existing.get("run_id") or "")
+    return bool(candidate_run) and candidate_run == existing_run and (
+        candidate.get("type") == existing.get("type")
+    )
 
 
 def _decode_event(line: bytes, line_number: int, path: Path) -> dict[str, Any]:
@@ -193,6 +291,13 @@ def _decode_event(line: bytes, line_number: int, path: Path) -> dict[str, Any]:
         raise EventStoreError(f"invalid JSONL at line {line_number} in {path}") from exc
     if not isinstance(event, dict):
         raise EventStoreError(f"event at line {line_number} in {path} is not an object")
+    if "received_at" in event:
+        try:
+            _validate_received_at(event["received_at"])
+        except EventValidationError as exc:
+            raise EventStoreError(
+                f"invalid received_at at line {line_number} in {path}: {exc}"
+            ) from exc
     return event
 
 
@@ -287,7 +392,6 @@ class EventStore:
             received_at=received_at,
             secret_values=secret_values,
         )
-        identity = event_identity(event)
         directory = self.path.parent
         directory_existed = directory.exists()
         directory.mkdir(parents=True, exist_ok=True)
@@ -314,10 +418,9 @@ class EventStore:
                         file=sys.stderr,
                     )
                     raw = raw[:valid_bytes]
-                if identity is not None:
-                    for existing in events:
-                        if event_identity(existing) == identity:
-                            return AppendResult(existing, False)
+                for existing in events:
+                    if _same_event(event, existing):
+                        return AppendResult(existing, False)
                 handle.seek(0, os.SEEK_END)
                 if raw and not raw.endswith(b"\n"):
                     # Последняя строка валидна, но без разделителя: дописать его,
