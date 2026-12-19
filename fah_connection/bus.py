@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
+
+READ_BACK_ATTEMPTS = 3
+READ_BACK_BACKOFF_SECONDS = 0.02
+LEDGER_LOCK_TIMEOUT_SECONDS = 5.0
+LEDGER_LOCK_BACKOFF_SECONDS = 0.01
 
 from .event_store import (
     AppendResult,
@@ -47,7 +54,23 @@ class EventBus:
     def _stored_event(self, appended: dict[str, Any]) -> dict[str, Any]:
         """Потребители получают объект, прочитанный обратно из event-store."""
 
-        events = self.store.read_events()
+        last_os_error: OSError | None = None
+        events: list[dict[str, Any]] = []
+        attempts = max(1, READ_BACK_ATTEMPTS)
+        for attempt in range(attempts):
+            try:
+                events = self.store.read_events()
+                last_os_error = None
+                break
+            except OSError as exc:
+                last_os_error = exc
+                if attempt + 1 < attempts:
+                    time.sleep(READ_BACK_BACKOFF_SECONDS * (2**attempt))
+        if last_os_error is not None:
+            raise EventStoreError(
+                f"read-back failed after {attempts} attempts: "
+                f"{last_os_error.__class__.__name__}: {last_os_error}"
+            ) from last_os_error
         identity = event_identity(appended)
         if identity is not None:
             for event in reversed(events):
@@ -103,11 +126,12 @@ class EventBus:
         if append.appended:
             try:
                 stored = self._stored_event(append.event)
-            except EventStoreError:
+            except (EventStoreError, OSError) as exc:
                 # Append уже durable: сбой read-back не отменяет доставку.
                 stored = dict(append.event)
                 print(
-                    "[bus] read-back after append failed: dispatching appended event",
+                    f"[bus] read-back after append failed ({exc.__class__.__name__}: {exc}): "
+                    "dispatching appended event",
                     file=sys.stderr,
                 )
         else:
@@ -152,6 +176,49 @@ class EventBus:
         ).hexdigest()
         return Path(str(self.store.path) + ".delivery") / f"{digest}.json"
 
+    @staticmethod
+    def _acquire_flock_ex(
+        fd: int,
+        *,
+        timeout: float | None = None,
+        backoff: float | None = None,
+    ) -> None:
+        """Ограниченное ожидание LOCK_EX с backoff вместо бесконечной блокировки."""
+
+        wait_timeout = LEDGER_LOCK_TIMEOUT_SECONDS if timeout is None else timeout
+        step = max(0.001, LEDGER_LOCK_BACKOFF_SECONDS if backoff is None else backoff)
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"timed out waiting for delivery ledger lock after {wait_timeout:.2f}s"
+                    ) from exc
+                time.sleep(min(step, remaining))
+                step = min(step * 2, 0.05)
+
+    @staticmethod
+    def _quarantine_ledger(path: Path, raw: bytes) -> Path | None:
+        """Сохранить повреждённый ledger рядом и вернуть путь карантина."""
+
+        quarantine = Path(f"{path}.corrupt")
+        try:
+            with quarantine.open("ab") as qhandle:
+                qhandle.write(raw)
+                if raw and not raw.endswith(b"\n"):
+                    qhandle.write(b"\n")
+                qhandle.flush()
+                os.fsync(qhandle.fileno())
+        except OSError:
+            return None
+        return quarantine
+
     @contextmanager
     def _delivery_ledger(self, event: Mapping[str, Any]) -> Iterator[dict[str, str]]:
         """Side-файл ``received_by`` под flock: успешная доставка не повторяется.
@@ -163,24 +230,44 @@ class EventBus:
         identity = event_identity(event)
         path = self._ledger_path(event)
         handle = None
+        locked = False
+        corrupted = False
         received: dict[str, str] = {}
         if path is not None:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                handle = path.open("a+", encoding="utf-8")
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                handle = path.open("a+b")
+                self._acquire_flock_ex(handle.fileno())
+                locked = True
                 handle.seek(0)
-                content = handle.read()
-                document = json.loads(content) if content.strip() else {}
-                recorded = document.get("received_by") if isinstance(document, dict) else None
-                if isinstance(recorded, dict):
-                    received = {str(name): str(status) for name, status in recorded.items()}
-            except (OSError, json.JSONDecodeError) as exc:
+                raw = handle.read()
+                if raw.strip():
+                    try:
+                        document = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        corrupted = True
+                        quarantine = self._quarantine_ledger(path, raw)
+                        location = f" (quarantined to {quarantine})" if quarantine else ""
+                        print(
+                            f"[bus] delivery ledger corrupted: {exc.__class__.__name__}{location}",
+                            file=sys.stderr,
+                        )
+                        document = {}
+                    recorded = document.get("received_by") if isinstance(document, dict) else None
+                    if isinstance(recorded, dict):
+                        received = {str(name): str(status) for name, status in recorded.items()}
+            except (OSError, TimeoutError) as exc:
                 print(
-                    f"[bus] delivery ledger unavailable: {exc.__class__.__name__}",
+                    f"[bus] delivery ledger unavailable: {exc.__class__.__name__}: {exc}",
                     file=sys.stderr,
                 )
                 if handle is not None:
+                    if locked:
+                        try:
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        locked = False
                     handle.close()
                     handle = None
         snapshot = dict(received)
@@ -189,19 +276,21 @@ class EventBus:
         finally:
             if handle is not None:
                 try:
-                    if received != snapshot:
+                    if received != snapshot or corrupted:
                         handle.seek(0)
                         handle.truncate()
-                        json.dump(
-                            {
-                                "identity": list(identity or ()),
-                                "received_by": received,
-                            },
-                            handle,
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        )
-                        handle.write("\n")
+                        payload = (
+                            json.dumps(
+                                {
+                                    "identity": list(identity or ()),
+                                    "received_by": received,
+                                },
+                                ensure_ascii=False,
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                        handle.write(payload)
                         handle.flush()
                         os.fsync(handle.fileno())
                 except OSError as exc:
@@ -210,8 +299,11 @@ class EventBus:
                         file=sys.stderr,
                     )
                 finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                    handle.close()
+                    try:
+                        if locked:
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
 
     def publish_json(self, raw: str) -> PublishResult:
         try:

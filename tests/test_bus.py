@@ -1,18 +1,21 @@
 """Шина: store-first, изолированный subprocess-модуль, env, дедуп, redaction."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
 import shlex
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from fah_connection import bus as bus_module
 from fah_connection import executor
 from fah_connection.bus import EventBus
 from fah_connection.event_store import EventStore, EventStoreError
@@ -166,6 +169,174 @@ class StoreFirstTest(BusTestCase):
             ("registry", "invalid"),
         ])
         self.assertEqual(len(self.store.read_events()), 1)
+
+    def test_corrupt_utf8_ledger_quarantined_and_does_not_abort_batch(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        ev1 = dict(EVENT, id="corrupt-ledger-1", title="first")
+        ev2 = dict(EVENT, id="corrupt-ledger-2", title="second")
+        ledger_path = bus._ledger_path(ev1)
+        assert ledger_path is not None
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_bytes = b"\xff\xfe\x00broken-utf8\n"
+        ledger_path.write_bytes(corrupt_bytes)
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            res1 = bus.publish(ev1)
+            res2 = bus.publish(ev2)
+
+        self.assertEqual([(m.module, m.status) for m in res1.modules], [("probe", "delivered")])
+        self.assertEqual([(m.module, m.status) for m in res2.modules], [("probe", "delivered")])
+        records = self.records(module_dir)
+        self.assertEqual([r["event"]["id"] for r in records], ["corrupt-ledger-1", "corrupt-ledger-2"])
+        quarantine_path = Path(f"{ledger_path}.corrupt")
+        self.assertTrue(quarantine_path.exists())
+        self.assertEqual(quarantine_path.read_bytes(), corrupt_bytes)
+        err_text = stderr.getvalue()
+        self.assertIn("corrupted", err_text)
+        self.assertIn("UnicodeDecodeError", err_text)
+
+        # Повторная публикация ev1 не должна дублировать доставку: ledger восстановлен.
+        dup = bus.publish(ev1)
+        self.assertFalse(dup.append.appended)
+        self.assertEqual(len(self.records(module_dir)), 2)
+
+    def test_read_back_transient_os_error_retries_with_backoff(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        real_read = self.store.read_events
+        calls = 0
+
+        def flaky_read() -> list[dict]:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise OSError("temporary read error")
+            return real_read()
+
+        with mock.patch.object(self.store, "read_events", side_effect=flaky_read), \
+             mock.patch.object(bus_module.time, "sleep") as sleep_mock:
+            result = bus.publish(dict(EVENT, id="read-back-retry-ok"))
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+        self.assertEqual([(m.module, m.status) for m in result.modules], [("probe", "delivered")])
+        received = self.records(module_dir)[0]["event"]
+        self.assertEqual(received["id"], "read-back-retry-ok")
+        self.assertIn("received_at", received)
+
+    def test_read_back_persistent_os_error_reports_and_still_dispatches(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        stderr = io.StringIO()
+        with mock.patch.object(
+            self.store, "read_events", side_effect=OSError("disk offline")
+        ) as read_mock, \
+             mock.patch.object(bus_module.time, "sleep") as sleep_mock, \
+             redirect_stderr(stderr):
+            result = bus.publish(dict(EVENT, id="read-back-oserror"))
+
+        self.assertEqual(read_mock.call_count, bus_module.READ_BACK_ATTEMPTS)
+        self.assertEqual(sleep_mock.call_count, bus_module.READ_BACK_ATTEMPTS - 1)
+        self.assertEqual([(m.module, m.status) for m in result.modules], [("probe", "delivered")])
+        self.assertEqual(self.records(module_dir)[0]["event"]["id"], "read-back-oserror")
+        err_text = stderr.getvalue()
+        self.assertIn("read-back", err_text)
+        self.assertIn("disk offline", err_text)
+
+    def test_ledger_lock_timeout_reports_explicit_error_and_dispatches(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        ev = dict(EVENT, id="lock-timeout-1")
+        ledger_path = bus._ledger_path(ev)
+        assert ledger_path is not None
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        holder = ledger_path.open("a+b")
+        try:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stderr = io.StringIO()
+            with mock.patch.object(bus_module, "LEDGER_LOCK_TIMEOUT_SECONDS", 0.08), \
+                 mock.patch.object(bus_module, "LEDGER_LOCK_BACKOFF_SECONDS", 0.01), \
+                 redirect_stderr(stderr):
+                result = bus.publish(ev)
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+            holder.close()
+
+        self.assertEqual([(m.module, m.status) for m in result.modules], [("probe", "delivered")])
+        self.assertEqual(len(self.records(module_dir)), 1)
+        err_text = stderr.getvalue()
+        self.assertIn("TimeoutError", err_text)
+        self.assertIn("timed out waiting for delivery ledger lock", err_text)
+
+    def test_concurrent_writers_do_not_lose_or_duplicate_deliveries(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+
+        # 1. Гонка двух писателей за один и тот же event id: ровно 1 запись и 1 доставка.
+        dup_barrier = threading.Barrier(2)
+        dup_results: list = []
+        dup_errors: list[BaseException] = []
+        dup_lock = threading.Lock()
+
+        def publish_dup() -> None:
+            try:
+                bus = EventBus(EventStore(self.store.path), registry_path=registry_path)
+                dup_barrier.wait(timeout=5)
+                res = bus.publish(dict(EVENT, id="race-dup-1"))
+                with dup_lock:
+                    dup_results.append(res)
+            except BaseException as exc:  # noqa: BLE001
+                with dup_lock:
+                    dup_errors.append(exc)
+
+        t1 = threading.Thread(target=publish_dup)
+        t2 = threading.Thread(target=publish_dup)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        self.assertEqual(dup_errors, [])
+        self.assertEqual(len(dup_results), 2)
+        self.assertEqual(len(self.store.read_events()), 1)
+        self.assertEqual(len(self.records(module_dir)), 1)
+
+        # 2. Гонка двух писателей с разными событиями: ни одно не теряется и не дублируется.
+        batch_barrier = threading.Barrier(2)
+        batch_errors: list[BaseException] = []
+
+        def publish_batch(prefix: str) -> None:
+            try:
+                bus = EventBus(EventStore(self.store.path), registry_path=registry_path)
+                batch_barrier.wait(timeout=5)
+                for idx in range(5):
+                    bus.publish(dict(EVENT, id=f"race-{prefix}-{idx}"))
+            except BaseException as exc:  # noqa: BLE001
+                with dup_lock:
+                    batch_errors.append(exc)
+
+        b1 = threading.Thread(target=publish_batch, args=("a",))
+        b2 = threading.Thread(target=publish_batch, args=("b",))
+        b1.start()
+        b2.start()
+        b1.join(timeout=15)
+        b2.join(timeout=15)
+        self.assertEqual(batch_errors, [])
+
+        stored_ids = [ev["id"] for ev in self.store.read_events()]
+        delivered_ids = [rec["event"]["id"] for rec in self.records(module_dir)]
+        expected_ids = {"race-dup-1"} | {
+            f"race-{prefix}-{idx}" for prefix in ("a", "b") for idx in range(5)
+        }
+        self.assertEqual(len(stored_ids), len(expected_ids))
+        self.assertEqual(set(stored_ids), expected_ids)
+        self.assertEqual(len(delivered_ids), len(expected_ids))
+        self.assertEqual(set(delivered_ids), expected_ids)
 
 
 class IsolationTest(BusTestCase):
