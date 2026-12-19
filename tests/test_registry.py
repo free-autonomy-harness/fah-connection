@@ -30,7 +30,7 @@ class RepositoryRegistryTest(unittest.TestCase):
         registry = ModuleRegistry.load(ROOT / "modules.json")
         self.assertEqual(
             {entry.name for entry in registry.entries},
-            {"console", "telegram", "hello-export"},
+            {"console", "telegram", "hello-export", "webhook-notify"},
         )
         for entry in registry.entries:
             for secret_name in entry.module.required_secrets:

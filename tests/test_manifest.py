@@ -35,6 +35,7 @@ class RepositoryManifestsTest(unittest.TestCase):
             "module.yml": "console",
             "connectors/telegram/module.yml": "telegram",
             "modules/hello-export/module.yml": "hello-export",
+            "modules/webhook-notify/module.yml": "webhook-notify",
         }
         for relative, name in expected.items():
             with self.subTest(manifest=relative):

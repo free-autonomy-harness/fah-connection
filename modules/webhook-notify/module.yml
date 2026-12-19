@@ -1,0 +1,19 @@
+# Модуль webhook-notify (connector): POST события шины на пользовательский URL.
+name: webhook-notify
+kind: connector
+entrypoint: webhook_notify/events.py
+enabled: true
+subscribe:
+  - daily_digest
+  - agent_failed
+  - publish_dispatched
+  - export_completed
+publish: []
+required_secrets:
+  # Конфиг, не секрет: URL получателя (http/https, без userinfo).
+  - FAH_WEBHOOK_URL
+  # Секрет: ключ HMAC-SHA256 подписи тела запроса.
+  - FAH_WEBHOOK_SECRET
+healthcheck:
+  type: command
+  argv: [python3, webhook_notify/events.py, --healthcheck]
