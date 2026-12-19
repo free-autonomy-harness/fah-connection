@@ -30,6 +30,12 @@
       "repo": "free-autonomy-harness/fah-connection",
       "manifest": "modules/telegram-digest/module.yml",
       "enabled": false
+    },
+    {
+      "name": "github-issue-sync",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "modules/github-issue-sync/module.yml",
+      "enabled": false
     }
   ]
 }

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Минимальный GitHub REST-клиент модуля: инъектируемый транспорт и retry.
+
+Транспорт по умолчанию — ``urllib.request.urlopen``; unit-тесты подменяют его
+фейком и в сеть не ходят. Наружу отдаются только статус и короткая причина:
+тело ответа, URL с query и заголовки (там токен) никогда не логируются.
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping
+
+API = "https://api.github.com"
+API_VERSION = "2022-11-28"
+USER_AGENT = "fah-connection-github-issue-sync/1"
+REQUEST_TIMEOUT = 5.0
+MAX_ATTEMPTS = 2
+RETRY_BACKOFF_SECONDS = 0.5
+MAX_RETRY_AFTER_SECONDS = 10
+MAX_PAGES = 2
+PER_PAGE = 100
+
+
+@dataclass(frozen=True)
+class Response:
+    """Ответ транспорта: статус, сырое тело, заголовки."""
+
+    status: int
+    body: bytes = b""
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+class ApiError(RuntimeError):
+    """Ошибка GitHub API: статус и причина без тела ответа и заголовков."""
+
+    def __init__(self, status: int | None, reason: str) -> None:
+        self.status = status
+        self.reason = reason
+        message = f"HTTP {status}: {reason}" if status is not None else reason
+        super().__init__(message)
+
+
+Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
+
+
+def default_transport(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None,
+    *,
+    timeout: float = REQUEST_TIMEOUT,
+) -> Response:
+    request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return Response(int(response.status), response.read(), dict(response.headers))
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = exc.read()
+        except OSError:
+            payload = b""
+        return Response(int(exc.code), payload, dict(exc.headers or {}))
+
+
+def _retry_after(headers: Mapping[str, str], default: float) -> float:
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return float(max(0, min(seconds, MAX_RETRY_AFTER_SECONDS)))
+
+
+def request(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    body: bytes | None = None,
+    transport: Transport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    attempts: int = MAX_ATTEMPTS,
+) -> Any:
+    """HTTP-запрос с retry на 429/5xx/сеть; JSON-ответ или ApiError."""
+    send = transport or default_transport
+    attempts = max(1, attempts)
+    last_status: int | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = send(method, url, headers, body)
+        except OSError as exc:
+            # URLError/timeout/connection errors: текст исключения может
+            # содержать URL с токеном, поэтому наружу только класс.
+            last_status = None
+            if attempt < attempts:
+                sleep(RETRY_BACKOFF_SECONDS * attempt)
+                continue
+            raise ApiError(None, f"network error ({exc.__class__.__name__})") from None
+        status = int(response.status)
+        if 200 <= status < 300:
+            if not response.body:
+                return None
+            try:
+                return json.loads(response.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(status, "malformed response body") from None
+        last_status = status
+        if status == 429 and attempt < attempts:
+            sleep(_retry_after(response.headers, RETRY_BACKOFF_SECONDS))
+            continue
+        if 500 <= status < 600 and attempt < attempts:
+            sleep(RETRY_BACKOFF_SECONDS * attempt)
+            continue
+        raise ApiError(status, "API error")
+    raise ApiError(last_status, "API error")
+
+
+def auth_headers(token: str, *, write: bool = False) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": API_VERSION,
+        "User-Agent": USER_AGENT,
+    }
+    if write:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def issues_url(repo: str, suffix: str = "") -> str:
+    return f"{API}/repos/{repo}/issues{suffix}"
+
+
+def list_issues(
+    repo: str,
+    token: str,
+    *,
+    transport: Transport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    max_pages: int = MAX_PAGES,
+) -> list[dict[str, Any]]:
+    """GET issues (state=all) не более max_pages страниц по 100."""
+    items: list[dict[str, Any]] = []
+    for page in range(1, max(1, max_pages) + 1):
+        url = f"{issues_url(repo)}?state=all&per_page={PER_PAGE}&page={page}"
+        payload = request(
+            "GET", url, headers=auth_headers(token), transport=transport, sleep=sleep
+        )
+        if not isinstance(payload, list):
+            raise ApiError(None, "malformed issues list")
+        page_items = [item for item in payload if isinstance(item, dict)]
+        items.extend(page_items)
+        if len(payload) < PER_PAGE:
+            break
+    return items
+
+
+def find_issue(items: list[dict[str, Any]], marker: str) -> tuple[int, str] | None:
+    """Первое issue с маркером в теле: (number, body)."""
+    for item in items:
+        number = item.get("number")
+        body = item.get("body")
+        if (
+            isinstance(number, int)
+            and not isinstance(number, bool)
+            and isinstance(body, str)
+            and marker in body
+        ):
+            return number, body
+    return None
+
+
+def _issue_payload(method: str, url: str, token: str, payload: dict[str, Any],
+                   transport: Transport | None, sleep: Callable[[float], None]) -> dict[str, Any]:
+    result = request(
+        method,
+        url,
+        headers=auth_headers(token, write=True),
+        body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        transport=transport,
+        sleep=sleep,
+    )
+    if not isinstance(result, dict):
+        raise ApiError(None, "malformed issue response")
+    return result
+
+
+def create_issue(
+    repo: str,
+    token: str,
+    title: str,
+    body: str,
+    *,
+    transport: Transport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    return _issue_payload(
+        "POST", issues_url(repo), token, {"title": title, "body": body}, transport, sleep
+    )
+
+
+def update_issue(
+    repo: str,
+    token: str,
+    number: int,
+    body: str,
+    *,
+    transport: Transport | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    return _issue_payload(
+        "PATCH",
+        issues_url(repo, f"/{int(number)}"),
+        token,
+        {"body": body},
+        transport,
+        sleep,
+    )

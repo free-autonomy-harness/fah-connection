@@ -40,6 +40,7 @@ class ConsoleViewTest(unittest.TestCase):
             "hello-export",
             "webhook-notify",
             "telegram-digest",
+            "github-issue-sync",
         ])
         for card in view:
             self.assertEqual(set(card), VIEW_KEYS)
@@ -64,7 +65,7 @@ class ConsoleViewTest(unittest.TestCase):
             code = console.main(["--view", "--registry", str(ROOT / "modules.json")])
         self.assertEqual(code, 0)
         view = json.loads(stdout.getvalue())
-        self.assertEqual(len(view), 5)
+        self.assertEqual(len(view), 6)
 
     def test_cli_view_invalid_registry_is_fail_closed(self) -> None:
         stderr = io.StringIO()

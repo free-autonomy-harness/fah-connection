@@ -1,0 +1,24 @@
+# Модуль github-issue-sync (connector): событие шины -> issue в целевом
+# GitHub-репозитории. Дедуп по маркеру в теле issue, идемпотентное обновление
+# managed-блока, dry-run по умолчанию (MODE=live только явно).
+# В modules.json запись по умолчанию disabled: сначала dry-run, потом live.
+name: github-issue-sync
+kind: connector
+entrypoint: github_issue_sync/sync.py
+enabled: true
+subscribe:
+  - agent_failed
+  - publish_dispatched
+  - export_completed
+  - daily_digest
+publish: []
+required_secrets:
+  # Секрет: fine-grained token с issues:write только на целевой репозиторий.
+  - GITHUB_TOKEN
+  # Конфиг: owner/repo целевого репозитория.
+  - FAH_ISSUE_REPO
+  # Конфиг: dry-run|live. Без значения шина ставит missing-secrets и не запускает.
+  - FAH_ISSUE_SYNC_MODE
+healthcheck:
+  type: command
+  argv: [python3, github_issue_sync/sync.py, --healthcheck]
