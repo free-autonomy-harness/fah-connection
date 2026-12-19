@@ -304,11 +304,16 @@ raise SystemExit(1)
         self.assertIn("telegram: missing-secrets", stdout)
         self.assertEqual(len(export_path.read_text(encoding="utf-8").splitlines()), 1)
         acked = {item["module"]: item["ack"] for item in self.ack_records()}
-        self.assertEqual(acked, {
-            "console": True,
-            "hello-export": True,
-            "telegram": False,
-        })
+        # modules.json расширяется независимыми PR (#13/#14/#15): сверяем только
+        # ожидаемые имена, иначе любой новый модуль (даже disabled) ломает тест.
+        self.assertEqual(
+            {name: acked.get(name) for name in ("console", "hello-export", "telegram")},
+            {
+                "console": True,
+                "hello-export": True,
+                "telegram": False,
+            },
+        )
 
 
 if __name__ == "__main__":
