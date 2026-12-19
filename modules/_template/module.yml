@@ -1,0 +1,14 @@
+# Шаблон манифеста leaf-модуля шины. Скопируйте каталог modules/_template в
+# modules/<my-module> и замените значения: контракт строгий, неизвестные ключи
+# запрещены, а секреты объявляются только именами (см. docs/module-dev-guide.md).
+name: my-module
+kind: connector
+entrypoint: module.py
+enabled: true
+subscribe:
+  - daily_digest
+publish: []
+required_secrets: []
+healthcheck:
+  type: command
+  argv: [python3, module.py, --healthcheck]
