@@ -1,0 +1,8 @@
+{
+  "type": "daily_digest",
+  "title": "FAH daily digest",
+  "detail": "3 runs succeeded, 1 failed",
+  "url": "https://example.com/runs/daily",
+  "source": "daily",
+  "id": "example-daily-digest"
+}

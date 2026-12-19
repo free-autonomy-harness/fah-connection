@@ -12,14 +12,17 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 READ_BACK_ATTEMPTS = 3
 READ_BACK_BACKOFF_SECONDS = 0.02
 LEDGER_LOCK_TIMEOUT_SECONDS = 5.0
 LEDGER_LOCK_BACKOFF_SECONDS = 0.01
+MAX_EVENT_FILE_BYTES = 1024 * 1024
 
+from . import executor
 from .event_store import (
     AppendResult,
     EventStore,
@@ -27,14 +30,50 @@ from .event_store import (
     EventValidationError,
     default_store_path,
     event_identity,
+    normalize_event,
 )
 from .modules import ModuleRegistry, ModuleResult, RegistryValidationError, default_registry_path
+
+
+def _utcnow() -> str:
+    now = datetime.now(timezone.utc)
+    return f"{now.strftime('%Y-%m-%dT%H:%M:%S')}.{now.microsecond // 1000:03d}Z"
+
+
+@dataclass(frozen=True)
+class AckRecord:
+    """Явный ack модуля: успешная доставка (exit 0) пишется в ack-журнал."""
+
+    identity: tuple[str, str]
+    module: str
+    status: str
+    ack: bool
+    duplicate: bool
+    at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "identity": list(self.identity),
+            "module": self.module,
+            "status": self.status,
+            "ack": self.ack,
+            "duplicate": self.duplicate,
+            "at": self.at,
+        }
 
 
 @dataclass(frozen=True)
 class PublishResult:
     append: AppendResult
     modules: tuple[ModuleResult, ...]
+    acks: tuple[AckRecord, ...] = ()
+
+
+def default_ack_log_path(store_path: str | os.PathLike[str]) -> Path:
+    """Ack-журнал рядом с store; FAH_ACK_LOG переопределяет путь."""
+
+    override = os.environ.get("FAH_ACK_LOG", "").strip()
+    return Path(override) if override else Path(str(store_path) + ".acks.jsonl")
 
 
 class EventBus:
@@ -46,10 +85,14 @@ class EventBus:
         registry: ModuleRegistry | None = None,
         *,
         registry_path: str | os.PathLike[str] | None = None,
+        ack_log_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self.store = store or EventStore()
         self.registry = registry
         self.registry_path = Path(registry_path) if registry_path is not None else default_registry_path()
+        self.ack_log_path = (
+            Path(ack_log_path) if ack_log_path is not None else default_ack_log_path(self.store.path)
+        )
 
     def _stored_event(self, appended: dict[str, Any]) -> dict[str, Any]:
         """Потребители получают объект, прочитанный обратно из event-store."""
@@ -87,7 +130,11 @@ class EventBus:
             return self.registry
         try:
             self.registry = ModuleRegistry.load(self.registry_path)
-        except (OSError, RegistryValidationError):
+        except (OSError, RegistryValidationError) as exc:
+            print(
+                f"[bus] registry invalid ({self.registry_path}): {exc}",
+                file=sys.stderr,
+            )
             return None
         return self.registry
 
@@ -111,18 +158,18 @@ class EventBus:
         registry = self._load_registry()
         append = self.store.append(payload, secret_values=self._secret_values(registry))
         try:
-            modules = self._deliver(append, registry)
+            modules, acks = self._deliver(append, registry)
         except Exception as exc:  # noqa: BLE001 - после durable append наружу ничего не бросаем
             print(
                 f"[bus] delivery failed after append: {exc.__class__.__name__}",
                 file=sys.stderr,
             )
-            modules = (ModuleResult("registry", "error"),)
-        return PublishResult(append, modules)
+            modules, acks = (ModuleResult("registry", "error"),), ()
+        return PublishResult(append, modules, acks)
 
     def _deliver(
         self, append: AppendResult, registry: ModuleRegistry | None
-    ) -> tuple[ModuleResult, ...]:
+    ) -> tuple[tuple[ModuleResult, ...], tuple[AckRecord, ...]]:
         if append.appended:
             try:
                 stored = self._stored_event(append.event)
@@ -142,14 +189,57 @@ class EventBus:
                 "delivering to modules without success",
                 file=sys.stderr,
             )
+        identity = event_identity(stored)
+        duplicate = not append.appended
         with self._delivery_ledger(stored) as received:
             delivered = tuple(
                 name for name, status in received.items() if status == "delivered"
             )
             results = self._dispatch(registry, stored, delivered)
+            acks: list[AckRecord] = []
             for result in results:
                 received[result.module] = result.status
-        return tuple(results)
+                if result.module in delivered:
+                    # Ack уже записан в прошлой доставке: журнал не дублируем.
+                    continue
+                if result.status == "timeout":
+                    print(
+                        f"[bus] module {result.module!r}: timeout after "
+                        f"{executor.DISPATCH_TIMEOUT_SECONDS:g}s, process killed",
+                        file=sys.stderr,
+                    )
+                acks.append(
+                    AckRecord(
+                        identity=identity,
+                        module=result.module,
+                        status=result.status,
+                        ack=result.status == "delivered",
+                        duplicate=duplicate,
+                        at=_utcnow(),
+                    )
+                )
+            self._append_acks(acks)
+        return tuple(results), tuple(acks)
+
+    def _append_acks(self, acks: Sequence[AckRecord]) -> None:
+        """Append-only ack-журнал; сбой журнала не отменяет доставку."""
+        if not acks:
+            return
+        try:
+            self.ack_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.ack_log_path.open("a", encoding="utf-8") as handle:
+                for ack in acks:
+                    handle.write(
+                        json.dumps(ack.as_dict(), ensure_ascii=False, sort_keys=True) + "\n"
+                    )
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            print(
+                f"[bus] ack log unavailable ({self.ack_log_path}): "
+                f"{exc.__class__.__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     @staticmethod
     def _dispatch(
@@ -315,16 +405,90 @@ class EventBus:
         return self.publish(payload)
 
 
+def _read_event_source(value: str) -> str:
+    """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin)."""
+    if value == "-":
+        return sys.stdin.read()
+    path = Path(value)
+    if path.exists() and not path.is_file():
+        raise EventValidationError(f"event path is not a file: {path}")
+    if path.is_file():
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise EventValidationError(f"cannot read event file {path}: {exc}") from exc
+        if len(raw) > MAX_EVENT_FILE_BYTES:
+            raise EventValidationError(
+                f"event file {path} is larger than {MAX_EVENT_FILE_BYTES} bytes"
+            )
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise EventValidationError(f"event file {path} is not UTF-8: {exc}") from exc
+    if value.lstrip().startswith("{"):
+        return value
+    raise EventValidationError(f"event file not found: {value}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Append EVENT_JSON and dispatch stored event")
+    parser = argparse.ArgumentParser(
+        prog="python -m fah_connection.bus",
+        description="Append an event to the event-store and dispatch it to subscribed modules",
+    )
+    parser.add_argument(
+        "--event",
+        metavar="PATH|JSON|-",
+        help="event source: JSON file, inline JSON object or '-' for stdin "
+        "(default: EVENT_JSON environment variable)",
+    )
     parser.add_argument("--store", default=str(default_store_path()))
     parser.add_argument("--registry", default=str(default_registry_path()))
+    parser.add_argument(
+        "--ack-log",
+        default=None,
+        help="ack audit log path (default: <store>.acks.jsonl or FAH_ACK_LOG)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate the event and print it normalized; no store append, no dispatch",
+    )
     args = parser.parse_args(argv)
-    raw = os.environ.get("EVENT_JSON", "").strip()
-    if not raw:
-        print("EVENT_JSON is empty — skip", file=sys.stderr)
+    if args.event is not None:
+        try:
+            raw = _read_event_source(args.event)
+        except EventValidationError as exc:
+            print(f"event rejected: {exc}", file=sys.stderr)
+            return 2
+    else:
+        raw = os.environ.get("EVENT_JSON", "").strip()
+        if not raw:
+            print(
+                "EVENT_JSON is empty and --event is not given - nothing to do",
+                file=sys.stderr,
+            )
+            return 0
+    if args.dry_run:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print(f"event rejected: invalid JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(payload, dict):
+            print("event rejected: event must be a JSON object", file=sys.stderr)
+            return 2
+        try:
+            event = normalize_event(payload)
+        except EventValidationError as exc:
+            print(f"event rejected: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(event, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
-    bus = EventBus(EventStore(args.store), registry_path=args.registry)
+    bus = EventBus(
+        EventStore(args.store),
+        registry_path=args.registry,
+        ack_log_path=args.ack_log,
+    )
     try:
         result = bus.publish_json(raw)
     except (EventValidationError, EventStoreError, OSError) as exc:
@@ -333,7 +497,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"event-store: {'appended' if result.append.appended else 'duplicate'}")
     for module in result.modules:
         print(f"{module.module}: {module.status}")
-    return 0
+    if result.acks:
+        print(
+            f"ack-log: {len(result.acks)} records -> {bus.ack_log_path}",
+            file=sys.stderr,
+        )
+    failed = [
+        module
+        for module in result.modules
+        if module.status in ("error", "timeout", "unhealthy", "invalid")
+    ]
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

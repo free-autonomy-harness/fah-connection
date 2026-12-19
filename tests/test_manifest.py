@@ -159,6 +159,38 @@ class ManifestStrictnessTest(unittest.TestCase):
         with self.assertRaises(ManifestError):
             parse_manifest(text, module_dir=self.root)
 
+    def test_yaml_aliases_are_rejected(self) -> None:
+        # Anchor+alias раскрывается при загрузке: даже 256 КБ файла могут
+        # раздуться экспоненциально, поэтому alias запрещён целиком.
+        text = (
+            "name: sample\n"
+            "kind: workflow\n"
+            "entrypoint: run.py\n"
+            "healthcheck: &hc {type: command, argv: [python3, run.py]}\n"
+            "subscribe: *hc\n"
+        )
+        with self.assertRaises(ManifestError) as caught:
+            parse_manifest(text, module_dir=self.root)
+        self.assertIn("alias", str(caught.exception))
+
+    def test_argv_healthcheck_must_not_reference_secret_names(self) -> None:
+        with self.assertRaises(ManifestError):
+            self.parse(manifest_dict(
+                required_secrets=["FAH_TEST_SECRET"],
+                healthcheck={
+                    "type": "command",
+                    "argv": ["python3", "run.py", "FAH_TEST_SECRET"],
+                },
+            ))
+        # Обычный argv без имён секретов валиден.
+        self.parse(manifest_dict(
+            required_secrets=["FAH_TEST_SECRET"],
+            healthcheck={
+                "type": "command",
+                "argv": ["python3", "run.py", "--healthcheck"],
+            },
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

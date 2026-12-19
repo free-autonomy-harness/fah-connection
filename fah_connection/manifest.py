@@ -93,7 +93,16 @@ def _load_yaml_strict(text: str) -> Any:
     yaml = _yaml()
 
     class _StrictLoader(yaml.SafeLoader):
-        pass
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            # Alias раскрывается при загрузке и может раздуть документ
+            # экспоненциально (billion laughs) даже из файла в 256 КБ.
+            if self.check_event(yaml.events.AliasEvent):
+                event = self.peek_event()
+                raise yaml.YAMLError(
+                    f"YAML alias *{event.anchor} запрещён в module.yml: "
+                    "anchors/aliases могут раскрываться экспоненциально (fail-closed)"
+                )
+            return super().compose_node(parent, index)
 
     def _construct_mapping(loader: Any, node: Any, deep: bool = False) -> Any:
         seen: set[Any] = set()
@@ -306,6 +315,12 @@ def _validate_healthcheck(value: Any, where: str, secrets: list[str]) -> dict[st
             or len(argv) > MAX_LIST_ITEMS
         ):
             raise ManifestError(f"{where}: argv должен быть непустым списком непустых строк")
+        for secret in secrets:
+            if secret in argv:
+                raise ManifestError(
+                    f"{where}: argv healthcheck ссылается на секрет {secret} — "
+                    "healthcheck не имеет доступа к секретам (fail-closed)"
+                )
         return {"type": "command", "argv": list(argv)}
     if hc_type == "http":
         return _validate_http(value, where)
