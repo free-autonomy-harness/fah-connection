@@ -1,0 +1,20 @@
+# Модуль telegram-digest (connector): фильтр по типам, группировка и дайджест
+# в Telegram. Транспорт - общий с connectors/telegram.
+name: telegram-digest
+kind: connector
+entrypoint: telegram_digest/digest.py
+enabled: true
+subscribe:
+  - daily_digest
+  - agent_failed
+  - publish_dispatched
+  - export_completed
+publish: []
+required_secrets:
+  # Секрет: токен бота (то же имя и значение, что у telegram-коннектора).
+  - TELEGRAM_BOT_TOKEN
+  # Секрет/конфиг: id чата получателя (то же имя, что у telegram-коннектора).
+  - TELEGRAM_CHAT_ID
+healthcheck:
+  type: command
+  argv: [python3, telegram_digest/digest.py, --healthcheck]

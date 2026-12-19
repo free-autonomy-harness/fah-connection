@@ -29,12 +29,21 @@ TIMEOUT = 15
 MAX_TEXT_LENGTH = 3900
 
 
-def send_message(token: str, chat_id: str, text: str, *, timeout: int = TIMEOUT) -> dict:
+def send_message(
+    token: str,
+    chat_id: str,
+    text: str,
+    *,
+    timeout: int = TIMEOUT,
+    parse_mode: str | None = None,
+) -> dict:
     payload = {
         "chat_id": chat_id,
         "text": text[:MAX_TEXT_LENGTH],
         "disable_web_page_preview": True,
     }
+    if parse_mode is not None:
+        payload["parse_mode"] = parse_mode
     req = urllib.request.Request(
         f"{API}/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -65,11 +74,18 @@ def _accepted(body: object) -> bool:
     return isinstance(body, dict) and body.get("ok") is True
 
 
-def send_with_retry(token: str, chat_id: str, text: str, *, attempts: int = 3) -> bool:
+def send_with_retry(
+    token: str,
+    chat_id: str,
+    text: str,
+    *,
+    attempts: int = 3,
+    parse_mode: str | None = None,
+) -> bool:
     """Отправка с retry (429/сеть). Возвращает True только при ok is True."""
     for attempt in range(1, attempts + 1):
         try:
-            body = send_message(token, chat_id, text)
+            body = send_message(token, chat_id, text, parse_mode=parse_mode)
         except urllib.error.HTTPError as exc:
             code = exc.code
             if code == 429 and attempt < attempts:

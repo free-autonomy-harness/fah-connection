@@ -1,0 +1,348 @@
+"""telegram-digest: фильтр, окно, дедуп, MarkdownV2 и fail-safe state без сети."""
+from __future__ import annotations
+
+import contextlib
+import io
+import itertools
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "modules" / "telegram-digest"))
+
+from connectors.telegram import send  # noqa: E402
+from fah_connection.bus import EventBus  # noqa: E402
+from fah_connection.event_store import EventStore  # noqa: E402
+from fah_connection.modules import ModuleRegistry  # noqa: E402
+from telegram_digest import digest, render, state  # noqa: E402
+
+TOKEN = "unit-test-token"
+CHAT_ID = "unit-test-chat"
+_IDS = itertools.count()
+
+
+class FakeSender:
+    """Фейковый транспорт: записывает вызовы, отдаёт заданные результаты."""
+
+    def __init__(self, results: list[bool] | None = None) -> None:
+        self.calls: list[dict] = []
+        self.results = list(results or [])
+
+    def __call__(self, token: str, chat_id: str, text: str, **kwargs) -> bool:
+        self.calls.append({"token": token, "chat_id": chat_id, "text": text, **kwargs})
+        return self.results.pop(0) if self.results else True
+
+
+def make_event(kind: str = "agent_failed", *, event_id: str | None = None, **overrides):
+    event = {
+        "id": event_id or f"{kind}-{next(_IDS)}",
+        "type": kind,
+        "title": f"{kind} title",
+        "detail": "",
+        "url": "",
+        "source": "harness",
+        "received_at": "2026-12-19T10:00:00.000Z",
+    }
+    event.update(overrides)
+    return event
+
+
+@contextlib.contextmanager
+def digest_env(**extra):
+    """Изолированный TMPDIR (state) + фиктивные telegram-переменные."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {
+            "TMPDIR": directory,
+            "TELEGRAM_BOT_TOKEN": TOKEN,
+            "TELEGRAM_CHAT_ID": CHAT_ID,
+        }
+        env.update(extra)
+        with mock.patch.dict(os.environ, env, clear=False):
+            yield Path(directory)
+
+
+def read_state() -> dict:
+    path = state.state_path(CHAT_ID)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class FilterTest(unittest.TestCase):
+    def test_non_included_type_is_skipped_without_state(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            self.assertFalse(digest.consume(make_event("export_completed"), sender=sender))
+            self.assertEqual(sender.calls, [])
+            self.assertFalse(state.state_path(CHAT_ID).exists())
+
+    def test_missing_secrets_is_skipped_without_state_or_send(self) -> None:
+        with digest_env(TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID=""):
+            sender = FakeSender()
+            self.assertFalse(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(sender.calls, [])
+            self.assertFalse(state.state_path(CHAT_ID).exists())
+
+
+class DedupTest(unittest.TestCase):
+    def test_duplicate_event_is_not_sent_twice(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            event = make_event("daily_digest", event_id="dup-1")
+            self.assertTrue(digest.consume(event, now=100.0, sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertFalse(digest.consume(event, now=101.0, sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertIn("dup-1", read_state()["seen"])
+
+    def test_pending_duplicate_is_not_appended_and_flush_retries(self) -> None:
+        with digest_env():
+            sender = FakeSender([False, True])
+            event = make_event("daily_digest", event_id="retry-1")
+            self.assertFalse(digest.consume(event, now=100.0, sender=sender))
+            document = read_state()
+            self.assertEqual([item["id"] for item in document["pending"]], ["retry-1"])
+            # Неудача снимает id с дедупа: повторная доставка повторит отправку.
+            self.assertNotIn("retry-1", document["seen"])
+            self.assertTrue(digest.consume(event, now=101.0, sender=sender))
+            document = read_state()
+            self.assertEqual(document["pending"], [])
+            self.assertIn("retry-1", document["seen"])
+            self.assertEqual(len(sender.calls), 2)
+
+
+class FlushTest(unittest.TestCase):
+    def test_daily_digest_flushes_immediately(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), now=1.0, sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertIn("daily\\_digest", sender.calls[0]["text"])
+            self.assertEqual(sender.calls[0]["parse_mode"], "MarkdownV2")
+            self.assertEqual(sender.calls[0]["attempts"], 2)
+
+    def test_twentieth_event_flushes(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            for index in range(19):
+                self.assertTrue(
+                    digest.consume(make_event(event_id=f"e-{index}"), now=1.0, sender=sender)
+                )
+            self.assertEqual(sender.calls, [])
+            self.assertTrue(digest.consume(make_event(event_id="e-19"), now=1.0, sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertIn("20 событий", sender.calls[0]["text"])
+            self.assertEqual(read_state()["pending"], [])
+
+    def test_hour_window_flushes(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            base = 1_000_000.0
+            self.assertTrue(digest.consume(make_event(event_id="w-1"), now=base, sender=sender))
+            self.assertTrue(
+                digest.consume(make_event(event_id="w-2"), now=base + 3599, sender=sender)
+            )
+            self.assertEqual(sender.calls, [])
+            self.assertTrue(
+                digest.consume(make_event(event_id="w-3"), now=base + 3600, sender=sender)
+            )
+            self.assertEqual(len(sender.calls), 1)
+            self.assertIn("3 события", sender.calls[0]["text"])
+
+
+class RenderTest(unittest.TestCase):
+    def test_md_escape_covers_every_special(self) -> None:
+        for char in "\\_*[]()~`>#+-=|{}.!":
+            with self.subTest(char=char):
+                self.assertEqual(render.md_escape(char), "\\" + char)
+        self.assertEqual(render.md_escape("plain 1"), "plain 1")
+
+    def test_groups_are_rendered_with_cap_and_order(self) -> None:
+        pending = [
+            state.summary(make_event("agent_failed", title=f"fail {index}",
+                                     received_at=f"2026-12-19T10:0{index}:00.000Z"))
+            for index in range(7)
+        ]
+        pending.append(state.summary(make_event("daily_digest", title="daily")))
+        text = render.render_digest(pending, window_started=0.0, now=3600.0)
+        self.assertLess(text.index("❌"), text.index("📊"))
+        self.assertIn("❌ *agent\\_failed* \\(7\\)", text)
+        self.assertIn("📊 *daily\\_digest* \\(1\\)", text)
+        self.assertIn("… и ещё 2", text)
+        self.assertEqual(text.count("• "), 6)
+        # Внутри группы - по received_at.
+        self.assertLess(text.index("fail 0"), text.index("fail 4"))
+
+    def test_truncates_to_max_text_length(self) -> None:
+        pending = []
+        for kind in ("agent_failed", "daily_digest", "publish_dispatched", "export_completed"):
+            for index in range(5):
+                pending.append(
+                    state.summary(
+                        make_event(kind, event_id=f"long-{kind}-{index}",
+                                   title="очень длинный заголовок. " * 50)
+                    )
+                )
+        text = render.render_digest(pending, window_started=0.0, now=3600.0)
+        self.assertGreater(len(pending), 0)
+        self.assertLessEqual(len(text), send.MAX_TEXT_LENGTH)
+        self.assertTrue(text.endswith("…"))
+        self.assertFalse(text.endswith("\\…"))
+
+
+class StateFailSafeTest(unittest.TestCase):
+    def test_corrupt_state_is_quarantined_and_start_fresh(self) -> None:
+        with digest_env():
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"{not json")
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            corrupt = path.with_name(path.name + ".corrupt")
+            self.assertEqual(corrupt.read_bytes().strip(), b"{not json")
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
+
+    def test_state_is_bounded(self) -> None:
+        with digest_env():
+            sender = FakeSender([False] * 60)
+            for index in range(60):
+                digest.consume(make_event(event_id=f"big-{index}"), now=1.0, sender=sender)
+            path = state.state_path(CHAT_ID)
+            document = json.loads(path.read_text())
+            self.assertLessEqual(len(document["pending"]), state.MAX_PENDING)
+            self.assertLessEqual(len(document["seen"]), state.MAX_SEEN)
+            self.assertLessEqual(path.stat().st_size, state.MAX_STATE_BYTES)
+
+    def test_unwritable_state_directory_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            blocker = Path(directory) / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TMPDIR": str(blocker / "sub"),
+                    "TELEGRAM_BOT_TOKEN": TOKEN,
+                    "TELEGRAM_CHAT_ID": CHAT_ID,
+                },
+                clear=False,
+            ):
+                sender = FakeSender()
+                self.assertFalse(digest.consume(make_event("daily_digest"), sender=sender))
+                self.assertEqual(sender.calls, [])
+
+
+class TransportExtensionTest(unittest.TestCase):
+    def test_parse_mode_is_optional_in_the_payload(self) -> None:
+        response = mock.MagicMock()
+        response.read.return_value = b'{"ok": true}'
+        response.__enter__.return_value = response
+        with mock.patch.object(send.urllib.request, "urlopen", return_value=response) as urlopen:
+            send.send_message(TOKEN, CHAT_ID, "text")
+            default_payload = json.loads(urlopen.call_args.args[0].data)
+            send.send_message(TOKEN, CHAT_ID, "text", parse_mode="MarkdownV2")
+            parsed_payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertNotIn("parse_mode", default_payload)
+        self.assertEqual(parsed_payload["parse_mode"], "MarkdownV2")
+
+    def test_send_with_retry_passes_parse_mode(self) -> None:
+        with mock.patch.object(send, "send_message", return_value={"ok": True}) as mocked:
+            self.assertTrue(
+                send.send_with_retry(TOKEN, CHAT_ID, "text", attempts=1, parse_mode="MarkdownV2")
+            )
+        mocked.assert_called_once_with(TOKEN, CHAT_ID, "text", parse_mode="MarkdownV2")
+
+
+class RedactionTest(unittest.TestCase):
+    def test_logs_do_not_expose_token_or_chat_id(self) -> None:
+        token = "very-secret-token-123"
+        chat = "very-secret-chat-456"
+        with digest_env(TELEGRAM_BOT_TOKEN=token, TELEGRAM_CHAT_ID=chat):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                digest.consume(make_event("export_completed"), sender=FakeSender())
+                digest.consume(
+                    make_event("daily_digest", title=token), sender=FakeSender([False])
+                )
+            output = stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn(token, output)
+        self.assertNotIn(chat, output)
+
+
+class MainTest(unittest.TestCase):
+    def test_empty_stdin_is_skipped(self) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO("")):
+            self.assertEqual(digest.main([]), digest.EXIT_SKIPPED)
+
+    def test_invalid_json_is_error(self) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO("not-json")):
+            self.assertEqual(digest.main([]), digest.EXIT_ERROR)
+
+    def test_healthcheck_mode(self) -> None:
+        with mock.patch.object(digest, "healthcheck", return_value=True):
+            self.assertEqual(digest.main(["--healthcheck"]), 0)
+        with mock.patch.object(digest, "healthcheck", return_value=False):
+            self.assertEqual(digest.main(["--healthcheck"]), 1)
+
+    def test_healthcheck_is_local_and_checks_writable_state_dir(self) -> None:
+        with digest_env():
+            self.assertTrue(digest.healthcheck())
+        with tempfile.TemporaryDirectory() as directory:
+            blocker = Path(directory) / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TMPDIR": str(blocker / "sub")}, clear=False):
+                self.assertFalse(digest.healthcheck())
+
+
+class BusIntegrationTest(unittest.TestCase):
+    """Шина на main: EventBus.publish с временными store/registry."""
+
+    def _registry(self) -> ModuleRegistry:
+        return ModuleRegistry.from_dict(
+            {
+                "version": 1,
+                "modules": [
+                    {
+                        "name": "telegram-digest",
+                        "repo": "free-autonomy-harness/fah-connection",
+                        "manifest": "modules/telegram-digest/module.yml",
+                        "enabled": True,
+                    }
+                ],
+            },
+            registry_dir=ROOT,
+        )
+
+    def _publish(self, event: dict, **env: str) -> list[tuple[str, str]]:
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.dict(os.environ, {"TMPDIR": directory, **env}, clear=False):
+                bus = EventBus(
+                    EventStore(Path(directory) / "events.jsonl"),
+                    registry=self._registry(),
+                )
+                result = bus.publish(event)
+        return [(module.module, module.status) for module in result.modules]
+
+    def test_event_outside_filter_is_skipped(self) -> None:
+        statuses = self._publish(
+            {"type": "export_completed", "title": "export", "id": "export-1"},
+            TELEGRAM_BOT_TOKEN="dummy",
+            TELEGRAM_CHAT_ID="dummy",
+        )
+        self.assertEqual(statuses, [("telegram-digest", "skipped")])
+
+    def test_missing_secrets_is_reported(self) -> None:
+        statuses = self._publish(
+            {"type": "daily_digest", "title": "daily", "id": "daily-1"},
+            TELEGRAM_BOT_TOKEN="",
+            TELEGRAM_CHAT_ID="",
+        )
+        self.assertEqual(statuses, [("telegram-digest", "missing-secrets")])
+
+
+if __name__ == "__main__":
+    unittest.main()
