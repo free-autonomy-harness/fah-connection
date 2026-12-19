@@ -75,7 +75,7 @@ class RepositoryDispatchIntegrationTest(unittest.TestCase):
             "detail": "success via minimax",
             "url": "https://example.com/run/43",
             "id": "publish-43",
-            "run_id": "run-43",
+            "run_id": "43",
             "source": "publish",
             "unexpected_secret": "must-not-be-stored",
         }
@@ -95,7 +95,7 @@ class RepositoryDispatchIntegrationTest(unittest.TestCase):
                 "received_at": stored[0]["received_at"],
                 "source": "publish",
                 "id": "publish-43",
-                "run_id": "run-43",
+                "run_id": "43",
             },
         )
         self.assertEqual(self.echoed(), stored)

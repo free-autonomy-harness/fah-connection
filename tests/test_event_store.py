@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from fah_connection.event_store import (
     EventStore,
     EventStoreError,
     EventValidationError,
+    event_identity,
     normalize_event,
 )
 
@@ -35,7 +37,7 @@ class NormalizeEventTest(unittest.TestCase):
                 "type": " daily_digest ",
                 "title": " FAH daily ",
                 "id": 42,
-                "run_id": "run-7",
+                "run_id": "007",
                 "TELEGRAM_BOT_TOKEN": "must-not-be-stored",
                 "unexpected": {"value": "must-not-be-stored"},
             },
@@ -52,7 +54,7 @@ class NormalizeEventTest(unittest.TestCase):
                 "received_at": "2026-01-02T03:04:05.000Z",
                 "source": "repository_dispatch",
                 "id": "42",
-                "run_id": "run-7",
+                "run_id": "7",
             },
         )
         self.assertNotIn("must-not-be-stored", json.dumps(event))
@@ -146,6 +148,10 @@ class EventContractSchemaTest(unittest.TestCase):
         self.assertIn("run_id", payload["properties"])
         dispatch = self.schema["definitions"]["harnessEventDispatch"]
         self.assertEqual(dispatch["properties"]["event_type"]["const"], "harness-event")
+        legacy = self.schema["definitions"]["legacyEventRecord"]
+        self.assertFalse(legacy.get("additionalProperties", True))
+        self.assertIn("not", legacy)
+        self.assertEqual(legacy["required"], ["type", "title"])
 
     def test_normalized_event_keys_are_the_schema_whitelist(self) -> None:
         event = normalize_event(
@@ -174,7 +180,7 @@ class EventStoreTest(unittest.TestCase):
             "url": "https://example.com/run/1",
             "source": "daily",
             "id": "event-1",
-            "run_id": "run-1",
+            "run_id": "1",
             "secret": "must-not-be-stored",
         }
 
@@ -194,7 +200,7 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(stored["received_at"], "2026-01-02T03:04:05.000Z")
         self.assertEqual(stored["source"], "daily")
         self.assertEqual(stored["id"], "event-1")
-        self.assertEqual(stored["run_id"], "run-1")
+        self.assertEqual(stored["run_id"], "1")
         self.assertNotIn("secret", stored)
         self.assertNotIn("must-not-be-stored", self.path.read_text(encoding="utf-8"))
 
@@ -212,9 +218,9 @@ class EventStoreTest(unittest.TestCase):
         del without_id["id"]
         first = self.store.append(without_id)
         self.assertTrue(first.appended)
-        self.assertEqual(first.event["id"], "run:run-1:publish_dispatched")
+        self.assertEqual(first.event["id"], "run:1:publish_dispatched")
         self.assertFalse(self.store.append(without_id).appended)
-        self.assertTrue(self.store.append(dict(without_id, run_id="run-2")).appended)
+        self.assertTrue(self.store.append(dict(without_id, run_id="2")).appended)
         self.assertEqual(len(self.store.read_events()), 2)
 
     def test_legacy_record_without_schema_stays_readable_and_dedupes(self) -> None:
@@ -395,6 +401,316 @@ class EventStoreDurabilityTest(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, UnicodeDecodeError)
         with self.assertRaises(EventStoreError):
             self.store.append(self.payload)
+
+
+def _is_json_type(instance: object, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(instance, dict)
+    if expected == "array":
+        return isinstance(instance, list)
+    if expected == "string":
+        return isinstance(instance, str)
+    if expected == "integer":
+        return isinstance(instance, int) and not isinstance(instance, bool)
+    if expected == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    if expected == "boolean":
+        return isinstance(instance, bool)
+    if expected == "null":
+        return instance is None
+    raise AssertionError(f"unsupported JSON type {expected}")
+
+
+def _schema_errors(instance: object, schema: dict, root: dict, path: str = "$") -> list[str]:
+    """Минимальный draft-07 subset, достаточный для event_store.schema.json."""
+
+    if "$ref" in schema:
+        target = root
+        for part in schema["$ref"][2:].split("/"):
+            target = target[part]
+        return _schema_errors(instance, target, root, path)
+    errors: list[str] = []
+    if "oneOf" in schema:
+        matches = sum(
+            1 for option in schema["oneOf"] if not _schema_errors(instance, option, root, path)
+        )
+        if matches != 1:
+            errors.append(f"{path}: oneOf matched {matches} branches")
+    if "not" in schema and not _schema_errors(instance, schema["not"], root, path):
+        errors.append(f"{path}: matches forbidden 'not' schema")
+    if "const" in schema and instance != schema["const"]:
+        errors.append(f"{path}: {instance!r} != const {schema['const']!r}")
+    expected = schema.get("type")
+    if expected is not None:
+        options = expected if isinstance(expected, list) else [expected]
+        if not any(_is_json_type(instance, option) for option in options):
+            errors.append(f"{path}: {instance!r} is not {expected}")
+    if isinstance(instance, dict):
+        for key in schema.get("required", []):
+            if key not in instance:
+                errors.append(f"{path}: missing required {key}")
+        properties = schema.get("properties", {})
+        for key, value in instance.items():
+            if key in properties:
+                errors.extend(_schema_errors(value, properties[key], root, f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}: unexpected property {key}")
+    if isinstance(instance, str):
+        if len(instance) < schema.get("minLength", 0):
+            errors.append(f"{path}: shorter than minLength")
+        pattern = schema.get("pattern")
+        if pattern is not None and re.search(pattern, instance) is None:
+            errors.append(f"{path}: {instance!r} does not match {pattern}")
+    if isinstance(instance, int) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
+    return errors
+
+
+class RunIdStrictnessTest(unittest.TestCase):
+    """Одно правило run_id для кода, схемы и README: положительное целое."""
+
+    def test_positive_integer_forms_are_accepted_and_canonicalized(self) -> None:
+        for value, expected in ((1001, "1001"), ("1001", "1001"), ("001001", "1001"), (1, "1")):
+            with self.subTest(value=value):
+                event = normalize_event(
+                    {"type": "daily_digest", "title": "daily", "run_id": value}
+                )
+                self.assertEqual(event["run_id"], expected)
+                self.assertEqual(event["id"], f"run:{expected}:daily_digest")
+
+    def test_non_positive_or_non_integer_run_id_is_rejected(self) -> None:
+        for value in ("abc", "12.5", "1e3", -1, 0, "0", "000", True, False, 1.5, [], {}):
+            with self.subTest(value=value), self.assertRaises(EventValidationError):
+                normalize_event(
+                    {"type": "daily_digest", "title": "daily", "run_id": value}
+                )
+
+    def test_empty_run_id_is_absent(self) -> None:
+        for value in (None, ""):
+            with self.subTest(value=value):
+                event = normalize_event(
+                    {"type": "daily_digest", "title": "daily", "run_id": value}
+                )
+                self.assertNotIn("run_id", event)
+
+    def test_schema_encodes_the_same_rule(self) -> None:
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        payload = schema["definitions"]["clientPayload"]["properties"]["run_id"]
+        record = schema["definitions"]["eventRecord"]["properties"]["run_id"]
+        for value in (1001, "1001", "001001"):
+            self.assertEqual(_schema_errors(value, payload, schema), [], value)
+            self.assertEqual(_schema_errors(str(int(value)), record, schema), [], value)
+        for value in ("abc", "12.5", -1, 0, "0", True, 1.5):
+            self.assertNotEqual(_schema_errors(value, payload, schema), [], value)
+
+
+class ReceivedAtValidationTest(unittest.TestCase):
+    """received_at: строгий ISO-8601 UTC при записи и чтении."""
+
+    def test_valid_utc_forms_are_accepted(self) -> None:
+        for stamp in (
+            "2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05.1Z",
+            "2026-01-02T03:04:05.123456Z",
+        ):
+            with self.subTest(stamp=stamp):
+                event = normalize_event(
+                    {"type": "daily_digest", "title": "daily"}, received_at=stamp
+                )
+                self.assertEqual(event["received_at"], stamp)
+
+    def test_garbage_received_at_is_rejected_on_write(self) -> None:
+        for stamp in (
+            "2026-01-02",
+            "not-a-date",
+            "2026-13-40T00:00:00Z",
+            "2026-01-02T03:04:05+00:00",
+            "2026-01-02T03:04:05",
+            "",
+            " ",
+        ):
+            with self.subTest(stamp=stamp), self.assertRaises(EventValidationError):
+                normalize_event(
+                    {"type": "daily_digest", "title": "daily"}, received_at=stamp
+                )
+
+    def test_garbage_received_at_is_rejected_on_read_and_missing_is_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            bad = {"type": "daily_digest", "title": "bad", "received_at": "yesterday"}
+            path.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+            with self.assertRaises(EventStoreError):
+                EventStore(path).read_events()
+            legacy = {"type": "daily_digest", "title": "legacy"}
+            path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+            self.assertEqual(EventStore(path).read_events(), [legacy])
+
+
+REAL_PAYLOADS = (
+    {
+        "schema": "fah-event/v1",
+        "type": "daily_digest",
+        "title": "FAH daily",
+        "detail": "3 issues",
+        "url": "https://github.com/free-autonomy-harness/fah-core/actions/runs/1",
+        "run_id": 48963025855,
+        "source": "daily",
+    },
+    {
+        "type": "publish_dispatched",
+        "title": "[fain] #43",
+        "detail": "success via minimax",
+        "url": "https://example.com/run/43",
+        "id": "publish-43",
+        "run_id": "43",
+        "source": "publish",
+    },
+    {
+        "type": "agent_failed",
+        "title": "agent failed",
+        "detail": "timeout",
+        "source": "work",
+    },
+    {
+        "type": "export_completed",
+        "title": "hello export",
+        "detail": "rows=2",
+        "source": "hello-export",
+    },
+)
+
+
+class BehavioralParityTest(unittest.TestCase):
+    """Producer↔consumer: реальные payload'ы проходят схему, нормализацию и round-trip."""
+
+    def setUp(self) -> None:
+        self.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.path = Path(self.tempdir.name) / "events.jsonl"
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_real_payloads_round_trip_through_schema_and_store(self) -> None:
+        store = EventStore(self.path)
+        stamp = "2026-01-02T03:04:05.000Z"
+        for payload in REAL_PAYLOADS:
+            with self.subTest(event_type=payload["type"]):
+                dispatch = {"event_type": "harness-event", "client_payload": payload}
+                self.assertEqual(
+                    _schema_errors(
+                        dispatch,
+                        self.schema["definitions"]["harnessEventDispatch"],
+                        self.schema,
+                    ),
+                    [],
+                )
+                event = normalize_event(payload, received_at=stamp)
+                self.assertEqual(
+                    _schema_errors(
+                        event, self.schema["definitions"]["eventRecord"], self.schema
+                    ),
+                    [],
+                )
+                self.assertTrue(store.append(payload, received_at=stamp).appended)
+                stored = store.read_events()[-1]
+                self.assertEqual(stored, event)
+                # Повторная нормализация сохранённой записи стабильна (consumer→producer).
+                self.assertEqual(
+                    normalize_event(stored, received_at=stored["received_at"]), stored
+                )
+
+
+class LegacySchemaTest(unittest.TestCase):
+    """Схема принимает исторические записи старого writer'а."""
+
+    def setUp(self) -> None:
+        self.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    def assert_branch(self, record: object, name: str) -> None:
+        matches = [
+            branch
+            for branch in ("harnessEventDispatch", "eventRecord", "legacyEventRecord")
+            if not _schema_errors(record, self.schema["definitions"][branch], self.schema)
+        ]
+        self.assertEqual(matches, [name], record)
+
+    def test_old_writer_record_without_schema_is_legacy(self) -> None:
+        self.assert_branch(
+            {
+                "type": "daily_digest",
+                "title": "daily",
+                "detail": "",
+                "url": "",
+                "received_at": "2026-01-02T03:04:05.000Z",
+                "source": "daily",
+                "id": "run:1001:daily_digest",
+                "run_id": "1001",
+            },
+            "legacyEventRecord",
+        )
+
+    def test_legacy_without_id_and_received_at_is_readable(self) -> None:
+        self.assert_branch({"type": "daily_digest", "title": "daily"}, "legacyEventRecord")
+
+    def test_legacy_with_id_but_missing_received_at(self) -> None:
+        self.assert_branch(
+            {"type": "daily_digest", "title": "daily", "id": "e-1"},
+            "legacyEventRecord",
+        )
+
+    def test_normalized_record_is_event_record_not_legacy(self) -> None:
+        event = normalize_event(
+            {"type": "daily_digest", "title": "daily", "run_id": 1},
+            received_at="2026-01-02T03:04:05.000Z",
+        )
+        self.assert_branch(event, "eventRecord")
+
+    def test_legacy_with_garbage_received_at_is_invalid(self) -> None:
+        record = {"type": "daily_digest", "title": "daily", "received_at": "yesterday"}
+        self.assertNotEqual(_schema_errors(record, self.schema, self.schema), [])
+
+
+class LegacyIdentityTest(unittest.TestCase):
+    """Legacy-записи без id дедупятся по стабильному ключу, а не схлопываются."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.path = Path(self.tempdir.name) / "events.jsonl"
+        self.store = EventStore(self.path)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_two_different_legacy_events_are_not_duplicates(self) -> None:
+        first = {"type": "daily_digest", "title": "one", "received_at": "2026-01-02T03:04:05.000Z"}
+        second = {"type": "daily_digest", "title": "two", "received_at": "2026-01-02T03:04:05.000Z"}
+        self.assertNotEqual(event_identity(first), event_identity(second))
+        # Тот же контент, другой ts — тоже другое событие (ts входит в ключ).
+        later = dict(first, received_at="2026-01-03T00:00:00.000Z")
+        self.assertNotEqual(event_identity(first), event_identity(later))
+        # Порядок полей и повтор того же события ключ не меняют.
+        reordered = {key: first[key] for key in reversed(list(first))}
+        self.assertEqual(event_identity(first), event_identity(reordered))
+
+    def test_legacy_run_event_is_deduped_on_append(self) -> None:
+        legacy = {
+            "type": "daily_digest",
+            "title": "daily",
+            "run_id": "1001",
+            "received_at": "2026-01-02T03:04:05.000Z",
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        result = self.store.append({"type": "daily_digest", "title": "other", "run_id": 1001})
+        self.assertFalse(result.appended)
+        self.assertEqual(result.event, legacy)
+        self.assertEqual(self.store.read_events(), [legacy])
+        # Другой тип при том же run_id — другое событие.
+        self.assertTrue(
+            self.store.append({"type": "publish_dispatched", "title": "x", "run_id": 1001}).appended
+        )
 
 
 if __name__ == "__main__":
