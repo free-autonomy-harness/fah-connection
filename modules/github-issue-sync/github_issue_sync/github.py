@@ -22,6 +22,7 @@ MAX_ATTEMPTS = 2
 RETRY_BACKOFF_SECONDS = 0.5
 MAX_RETRY_AFTER_SECONDS = 10
 PER_PAGE = 100
+MAX_PAGES = 100
 
 
 @dataclass(frozen=True)
@@ -153,10 +154,14 @@ def list_issues(
     transport: Transport | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """GET issues (state=all) по 100 на страницу, пока страница не пустая/неполная."""
+    """GET issues (state=all) по 100 на страницу, пока страница не пустая/неполная.
+
+    Защитный предел ``MAX_PAGES``: если и после него страницы полные, обход
+    прерывается явной ошибкой (не тихим обрывом), чтобы сломанный сервер,
+    вечно отдающий по 100, не зациклил цикл.
+    """
     items: list[dict[str, Any]] = []
-    page = 1
-    while True:
+    for page in range(1, MAX_PAGES + 1):
         url = f"{issues_url(repo)}?state=all&per_page={PER_PAGE}&page={page}"
         payload = request(
             "GET", url, headers=auth_headers(token), transport=transport, sleep=sleep
@@ -165,9 +170,12 @@ def list_issues(
             raise ApiError(None, "malformed issues list")
         items.extend(item for item in payload if isinstance(item, dict))
         if len(payload) < PER_PAGE:
-            break
-        page += 1
-    return items
+            return items
+    raise ApiError(
+        None,
+        f"issues pagination exceeded MAX_PAGES={MAX_PAGES} "
+        f"(~{MAX_PAGES * PER_PAGE} issues)",
+    )
 
 
 def find_issue(items: list[dict[str, Any]], marker: str) -> tuple[int, str] | None:

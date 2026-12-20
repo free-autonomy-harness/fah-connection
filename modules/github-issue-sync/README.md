@@ -37,7 +37,8 @@ Fine-grained personal access token, `issues: write` только на целев
 
 - маркер: `sha256(id события)[:32]` (сырой id в issue не пишется);
 - live: `GET /repos/{owner}/{repo}/issues?state=all&per_page=100&page=N`
-  (обход страниц до пустой/неполной), найден маркер ->
+  (обход страниц до пустой/неполной; защитный предел `MAX_PAGES=100` страниц
+  (~10k issues) → явная ошибка `ApiError`, не тихий обрыв), найден маркер ->
   `PATCH .../issues/{number}` только телом, не найден -> `POST .../issues` с
   `title`/`body`;
 - если новое тело равно старому (кроме `synced_at`) — PATCH не выполняется;

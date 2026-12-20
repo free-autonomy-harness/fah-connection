@@ -358,6 +358,21 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([call["method"] for call in transport.calls], ["GET", "POST"])
 
+    def test_pagination_is_capped_with_explicit_error(self) -> None:
+        # Сломанный сервер всегда отдаёт полную страницу: ровно MAX_PAGES GET,
+        # затем явная ошибка (exit 3 + сообщение), а не тихий обрыв/зацикливание.
+        page = [{"number": i, "body": "no marker"} for i in range(100)]
+        transport = FakeTransport([ok(page)] * (github.MAX_PAGES + 5))
+        code, _, err, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 3)
+        self.assertEqual(len(transport.calls), github.MAX_PAGES)
+        self.assertTrue(all(call["method"] == "GET" for call in transport.calls))
+        self.assertTrue(
+            transport.calls[-1]["url"].endswith(f"page={github.MAX_PAGES}")
+        )
+        self.assertIn(f"MAX_PAGES={github.MAX_PAGES}", err)
+        self.assertIn("pagination exceeded", err)
+
     def test_live_without_token_skips_without_calls(self) -> None:
         transport = FakeTransport([])
         code, _, err, _ = run_event(
