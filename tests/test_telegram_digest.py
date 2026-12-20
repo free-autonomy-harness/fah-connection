@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import itertools
 import json
@@ -330,6 +331,171 @@ class StateFailSafeTest(unittest.TestCase):
                 self.assertEqual(sender.calls, [])
 
 
+class StateSizeInvariantTest(unittest.TestCase):
+    """state ≤64 KiB гарантируется и при одном pending, и при длинных id."""
+
+    def test_short_id_is_stable_and_within_the_field_limit(self) -> None:
+        key = "z" * 1000
+        self.assertEqual(state.short_id(key), state.short_id(key))
+        self.assertNotEqual(state.short_id(key), state.short_id("z" * 999))
+        self.assertLessEqual(len(state.short_id(key)), state.MAX_FIELD_CHARS)
+        self.assertEqual(state.short_id("short-id"), "short-id")
+        self.assertTrue(state.short_id(key).startswith("sha256:"))
+
+    def test_bounded_guarantees_the_limit_with_a_single_pending(self) -> None:
+        huge = "x" * (state.MAX_STATE_BYTES * 2)
+        document = {
+            "version": state.STATE_VERSION,
+            "window_started": 1.0,
+            "pending": [
+                {
+                    "id": huge,
+                    "title": huge,
+                    "detail": huge,
+                    "url": huge,
+                    "source": huge,
+                    "received_at": huge,
+                }
+            ],
+            "seen": {},
+        }
+        result = state.bounded(document)
+        self.assertLessEqual(len(state._encode(result)), state.MAX_STATE_BYTES)
+        self.assertLessEqual(len(result["pending"][0]["id"]), state.MAX_FIELD_CHARS)
+
+    def test_bounded_never_breaks_out_with_one_pending(self) -> None:
+        # Искусственно маленький лимит: даже один pending обязан уложиться в него
+        # (сжатие полей), а не выйти из цикла с превышением.
+        document = {
+            "version": state.STATE_VERSION,
+            "window_started": 1.0,
+            "pending": [
+                {
+                    "id": "p-1",
+                    "title": "t" * state.MAX_FIELD_CHARS,
+                    "detail": "d" * state.MAX_FIELD_CHARS,
+                }
+            ],
+            "seen": {},
+        }
+        with mock.patch.object(state, "MAX_STATE_BYTES", 256):
+            result = state.bounded(document)
+            self.assertLessEqual(len(state._encode(result)), 256)
+
+    def test_bounded_guarantees_the_limit_with_many_long_seen_keys(self) -> None:
+        huge = "s" * 1000
+        document = {
+            "version": state.STATE_VERSION,
+            "window_started": 1.0,
+            "pending": [{"id": "p-1", "title": "queued"}],
+            "seen": {f"{huge}-{index}": float(index) for index in range(state.MAX_SEEN)},
+        }
+        result = state.bounded(document)
+        self.assertLessEqual(len(state._encode(result)), state.MAX_STATE_BYTES)
+        self.assertLessEqual(len(result["seen"]), state.MAX_SEEN)
+
+    def test_huge_event_id_is_deduped_across_runs(self) -> None:
+        # В state id лёг нормализованным; повторный запуск с тем же длинным id
+        # обязан вычислить тот же короткий ключ и не отправить дайджест снова.
+        with digest_env():
+            sender = FakeSender()
+            event = make_event("daily_digest", event_id="e" * 200_000)
+            self.assertTrue(digest.consume(event, now=100.0, sender=sender))
+            self.assertFalse(digest.consume(event, now=101.0, sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+
+    def test_consume_with_huge_event_id_keeps_state_under_limit(self) -> None:
+        with digest_env():
+            sender = FakeSender([False])
+            event = make_event("daily_digest", event_id="e" * 200_000)
+            self.assertFalse(digest.consume(event, now=100.0, sender=sender))
+            path = state.state_path(CHAT_ID)
+            self.assertLessEqual(path.stat().st_size, state.MAX_STATE_BYTES)
+            document = json.loads(path.read_text(encoding="utf-8"))
+            for item in document["pending"]:
+                self.assertLessEqual(len(item["id"]), state.MAX_FIELD_CHARS)
+            for key in document["seen"]:
+                self.assertLessEqual(len(key), state.MAX_FIELD_CHARS)
+
+    def test_legacy_oversized_state_is_normalized_on_next_save(self) -> None:
+        with digest_env():
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            huge = "y" * 200_000
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": state.STATE_VERSION,
+                        "window_started": 1.0,
+                        "pending": [{"id": huge, "title": "legacy"}],
+                        "seen": {huge: 2.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertGreater(path.stat().st_size, state.MAX_STATE_BYTES)
+            self.assertTrue(
+                digest.consume(make_event("agent_failed"), now=2.0, sender=FakeSender())
+            )
+            self.assertLessEqual(path.stat().st_size, state.MAX_STATE_BYTES)
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(all(len(key) <= state.MAX_FIELD_CHARS for key in document["seen"]))
+            self.assertTrue(
+                all(len(item["id"]) <= state.MAX_FIELD_CHARS for item in document["pending"])
+            )
+
+
+class EffectiveEnabledTest(unittest.TestCase):
+    """Итоговый флаг enabled = modules.json AND module.yml (fail-closed)."""
+
+    def _registry(self, *, enabled: bool) -> ModuleRegistry:
+        return ModuleRegistry.from_dict(
+            {
+                "version": 1,
+                "modules": [
+                    {
+                        "name": "telegram-digest",
+                        "repo": "free-autonomy-harness/fah-connection",
+                        "manifest": "modules/telegram-digest/module.yml",
+                        "enabled": enabled,
+                    }
+                ],
+            },
+            registry_dir=ROOT,
+        )
+
+    def _dispatch(self, registry: ModuleRegistry) -> list[tuple[str, str]]:
+        event = make_event("daily_digest", event_id="enabled-1")
+        env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": CHAT_ID}
+        results = registry.dispatch(event, parent_env=env)
+        return [(result.module, result.status) for result in results]
+
+    def test_shipped_module_is_effectively_disabled(self) -> None:
+        registry = ModuleRegistry.load(ROOT / "modules.json")
+        entry = next(entry for entry in registry.entries if entry.name == "telegram-digest")
+        self.assertFalse(entry.enabled)
+        self.assertFalse(entry.module.enabled)
+        self.assertFalse(entry.effective_enabled)
+
+    def test_disabled_registry_entry_is_not_executed(self) -> None:
+        with digest_env():
+            self.assertEqual(
+                self._dispatch(self._registry(enabled=False)),
+                [("telegram-digest", "disabled")],
+            )
+            directory = Path(os.environ["TMPDIR"]) / state.STATE_DIR_NAME
+            self.assertEqual(list(directory.glob("*")) if directory.exists() else [], [])
+
+    def test_manifest_disabled_wins_even_if_registry_is_enabled(self) -> None:
+        with digest_env():
+            self.assertEqual(
+                self._dispatch(self._registry(enabled=True)),
+                [("telegram-digest", "disabled")],
+            )
+            directory = Path(os.environ["TMPDIR"]) / state.STATE_DIR_NAME
+            self.assertEqual(list(directory.glob("*")) if directory.exists() else [], [])
+
+
 class TransportExtensionTest(unittest.TestCase):
     def test_parse_mode_is_optional_in_the_payload(self) -> None:
         response = mock.MagicMock()
@@ -396,20 +562,14 @@ class BusIntegrationTest(unittest.TestCase):
     """Шина на main: EventBus.publish с временными store/registry."""
 
     def _registry(self) -> ModuleRegistry:
-        return ModuleRegistry.from_dict(
-            {
-                "version": 1,
-                "modules": [
-                    {
-                        "name": "telegram-digest",
-                        "repo": "free-autonomy-harness/fah-connection",
-                        "manifest": "modules/telegram-digest/module.yml",
-                        "enabled": True,
-                    }
-                ],
-            },
-            registry_dir=ROOT,
+        # Реальные флаги модуля выключены (см. EffectiveEnabledTest); здесь
+        # интеграцию шины проверяем с принудительно включённым модулем.
+        shipped = ModuleRegistry.load(ROOT / "modules.json")
+        entry = next(entry for entry in shipped.entries if entry.name == "telegram-digest")
+        forced = dataclasses.replace(
+            entry, enabled=True, module=dataclasses.replace(entry.module, enabled=True)
         )
+        return ModuleRegistry([forced])
 
     def _publish(self, event: dict, **env: str) -> list[tuple[str, str]]:
         with tempfile.TemporaryDirectory() as directory:

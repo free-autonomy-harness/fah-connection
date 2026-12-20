@@ -109,7 +109,9 @@ def consume(
     send_digest: Sender = sender or send.send_with_retry
     try:
         with state.locked(chat_id, now=moment) as document:
-            key = event_key(event)
+            # id шины не ограничен по длине: в state и дедуп он попадает только
+            # в нормализованном виде (≤ MAX_FIELD_CHARS, длинные - sha256).
+            key = state.short_id(event_key(event))
             if key in document["seen"]:
                 _log("duplicate event - skip", token, chat_id)
                 return False

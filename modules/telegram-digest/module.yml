@@ -3,7 +3,10 @@
 name: telegram-digest
 kind: connector
 entrypoint: telegram_digest/digest.py
-enabled: true
+# Выключен намеренно: коннектор telegram уже доставляет те же события, и
+# включение обоих на одном чате даёт двойные сообщения. Модуль исполняется,
+# только когда enabled: true и здесь, и в modules.json (effective = AND).
+enabled: false
 subscribe:
   - daily_digest
   - agent_failed

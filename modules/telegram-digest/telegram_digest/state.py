@@ -31,6 +31,9 @@ MAX_PENDING = 50
 MAX_SEEN = 200
 MAX_STATE_BYTES = 64 * 1024
 MAX_FIELD_CHARS = 500
+# Пол при сжатии единственного pending: ниже него поля не режем, элемент
+# выбрасывается целиком (см. bounded).
+MIN_FIELD_CHARS = 32
 LOCK_TIMEOUT_SECONDS = 5.0
 LOCK_BACKOFF_SECONDS = 0.01
 # Whitelist полей события: всё остальное в state не попадает.
@@ -51,6 +54,20 @@ def state_path(chat_id: str, directory: Path | None = None) -> Path:
     return (directory or state_dir()) / f"state-{digest}.json"
 
 
+def short_id(value: Any) -> str:
+    """Стабильный id не длиннее MAX_FIELD_CHARS: длинные id заменяются sha256.
+
+    id события приходит из шины и по длине не ограничен; в state и в ключе
+    дедупа он должен подчиняться тому же лимиту, что и остальные поля, иначе
+    один pending обходит инвариант файла ≤64 KiB.
+    """
+    text = str(value)
+    if len(text) <= MAX_FIELD_CHARS:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"[:MAX_FIELD_CHARS]
+
+
 def summary(event: Mapping[str, Any]) -> dict[str, str]:
     """Whitelist-поля события для pending, значения обрезаны и приведены к str."""
     result: dict[str, str] = {}
@@ -60,7 +77,7 @@ def summary(event: Mapping[str, Any]) -> dict[str, str]:
             continue
         text = str(value).strip()
         if text:
-            result[field] = text[:MAX_FIELD_CHARS]
+            result[field] = short_id(text) if field == "id" else text[:MAX_FIELD_CHARS]
     return result
 
 
@@ -85,16 +102,45 @@ def _lru(seen: Mapping[str, float]) -> dict[str, float]:
     return {key: value for key, value in newest}
 
 
-def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Урезать state до контрактных лимитов (pending/seen/размер файла)."""
+def _bounded_item(item: Mapping[str, Any]) -> dict[str, str]:
+    """Whitelist-поля одной pending-записи в пределах MAX_FIELD_CHARS."""
+    clean: dict[str, str] = {}
+    for key, value in item.items():
+        if key not in SUMMARY_FIELDS or value is None:
+            continue
+        text = str(value)
+        clean[str(key)] = short_id(text) if key == "id" else text[:MAX_FIELD_CHARS]
+    return clean
 
-    pending = [dict(item) for item in document.get("pending", []) if isinstance(item, dict)]
-    pending = pending[-MAX_PENDING:]
-    seen = {
-        str(key): float(value)
-        for key, value in dict(document.get("seen", {})).items()
-        if str(key)
-    }
+
+def _bounded_seen(seen: Mapping[str, Any]) -> dict[str, float]:
+    """Нормализовать ключи дедупа (короткие id) и оставить LRU-хвост."""
+    normalized: dict[str, float] = {}
+    for key, value in seen.items():
+        text = short_id(key)
+        if not text:
+            continue
+        try:
+            stamp = float(value)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        normalized[text] = max(normalized.get(text, stamp), stamp)
+    return _lru(normalized)
+
+
+def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Урезать state до контрактных лимитов (pending/seen/размер файла).
+
+    Инвариант: результат всегда кодируется в ≤ MAX_STATE_BYTES. Поэтому при
+    единственном pending цикл не останавливается: сначала сжимаются его поля,
+    и только если сжать нечего - запись выбрасывается (пустой документ заведомо
+    меньше лимита).
+    """
+
+    pending = [
+        _bounded_item(item) for item in document.get("pending", []) if isinstance(item, dict)
+    ]
+    pending = [item for item in pending if item][-MAX_PENDING:]
     try:
         window_started = float(document.get("window_started", 0.0))
     except (TypeError, ValueError):
@@ -103,7 +149,7 @@ def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
         "version": STATE_VERSION,
         "window_started": window_started,
         "pending": pending,
-        "seen": _lru(seen),
+        "seen": _bounded_seen(document.get("seen", {})),
     }
     # Сначала жертвуем старейшим seen (дедуп), потом старейшим pending (доставка):
     # потерять дедуп-запись безопаснее, чем потерять недоставленное событие.
@@ -113,6 +159,13 @@ def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
             result["seen"].pop(oldest, None)
         elif len(result["pending"]) > 1:
             result["pending"].pop(0)
+        elif result["pending"]:
+            item = result["pending"][0]
+            field = max(item, key=lambda name: len(item[name]))
+            if len(item[field]) > MIN_FIELD_CHARS:
+                item[field] = item[field][: max(MIN_FIELD_CHARS, len(item[field]) // 2)]
+            else:
+                result["pending"].pop(0)
         else:
             break
     return result
@@ -159,23 +212,21 @@ def _parse(raw: bytes, path: Path, now: float) -> dict[str, Any]:
         for item in raw_pending:
             if not isinstance(item, dict):
                 continue
-            clean = {
-                str(key): str(value)[:MAX_FIELD_CHARS]
-                for key, value in item.items()
-                if key in SUMMARY_FIELDS and value is not None
-            }
+            clean = _bounded_item(item)
             if clean:
                 pending.append(clean)
     seen: dict[str, float] = {}
     raw_seen = document.get("seen")
     if isinstance(raw_seen, dict):
         for key, value in raw_seen.items():
-            if not isinstance(key, str) or not key:
+            text = short_id(key)
+            if not text:
                 continue
             try:
-                seen[key] = float(value)
+                stamp = float(value)
             except (TypeError, ValueError):
-                seen[key] = now
+                stamp = now
+            seen[text] = max(seen.get(text, stamp), stamp)
     return {
         "version": STATE_VERSION,
         "window_started": window_started,
