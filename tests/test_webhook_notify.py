@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -267,6 +268,33 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(len(transport.calls), 3)
         self.assertEqual(sleeps, [0.5, 1.0])
 
+    def test_http_exception_is_retried_and_redacted(self) -> None:
+        transport = FakeTransport(
+            http.client.IncompleteRead(b"capability-token", 10),
+            http.client.BadStatusLine(URL),
+            http.client.HTTPException(f"broken {URL} {SECRET}"),
+        )
+        stderr = io.StringIO()
+        ok, sleeps = deliver(transport, stderr=stderr)
+        self.assertFalse(ok)
+        self.assertEqual(len(transport.calls), 3)
+        self.assertEqual(sleeps, [0.5, 1.0])
+        output = stderr.getvalue()
+        self.assertIn("IncompleteRead", output)
+        self.assertIn("BadStatusLine", output)
+        for forbidden in (SECRET, URL, "hooks.example.com", "capability-token"):
+            self.assertNotIn(forbidden, output)
+        self.assertNotIn("Traceback", output)
+
+    def test_http_exception_then_success(self) -> None:
+        transport = FakeTransport(
+            http.client.IncompleteRead(b"partial", 10), events.Response(200)
+        )
+        ok, sleeps = deliver(transport)
+        self.assertTrue(ok)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(sleeps, [0.5])
+
     def test_body_timestamp_and_signature_are_stable_between_attempts(self) -> None:
         transport = FakeTransport(events.Response(503), events.Response(200))
         ok, _ = deliver(transport)
@@ -310,6 +338,47 @@ class RetryTest(unittest.TestCase):
         self.assertFalse(ok)
         # attempt 1: 5 c + Retry-After 10; attempt 2: ещё 5 c -> бюджет 16.5 c исчерпан.
         self.assertEqual(sleeps, [10.0])
+
+
+class PostTransportTest(unittest.TestCase):
+    """post(): HTTPException из urllib/http.client -> TransportError без URL."""
+
+    def post_raising(self, exc: BaseException) -> events.TransportError:
+        opener = mock.Mock()
+        opener.open.side_effect = exc
+        with mock.patch.object(
+            events.urllib.request, "build_opener", return_value=opener
+        ), self.assertRaises(events.TransportError) as caught:
+            events.post(URL, b"{}", {"X-Test": "1"}, 1.0)
+        return caught.exception
+
+    def test_http_exception_becomes_transport_error_without_url(self) -> None:
+        cases = (
+            http.client.InvalidURL(f"nonnumeric port: '1{URL}'"),
+            http.client.BadStatusLine(URL),
+            http.client.IncompleteRead(b"capability-token", 10),
+        )
+        for exc in cases:
+            with self.subTest(exc=type(exc).__name__):
+                error = self.post_raising(exc)
+                self.assertEqual(error.reason, type(exc).__name__)
+                for forbidden in (SECRET, URL, "hooks.example.com", "capability-token"):
+                    self.assertNotIn(forbidden, str(error))
+
+    def test_post_http_exception_is_fail_soft_through_deliver(self) -> None:
+        stderr = io.StringIO()
+        opener = mock.Mock()
+        opener.open.side_effect = http.client.InvalidURL(f"bad {URL}")
+        with mock.patch.object(
+            events.urllib.request, "build_opener", return_value=opener
+        ):
+            ok, sleeps = deliver(events.post, stderr=stderr)
+        self.assertFalse(ok)
+        self.assertEqual(sleeps, [0.5, 1.0])
+        output = stderr.getvalue()
+        self.assertIn("InvalidURL", output)
+        for forbidden in (SECRET, URL, "capability-token"):
+            self.assertNotIn(forbidden, output)
 
 
 class RedactionTest(unittest.TestCase):
@@ -420,6 +489,20 @@ class MainTest(unittest.TestCase):
                 ) as consume:
                     self.assertEqual(events.main([]), expected)
                 consume.assert_called_once()
+
+    def test_unexpected_consume_error_is_fail_soft_exit_3_without_token(self) -> None:
+        stderr = io.StringIO()
+        leaky = http.client.InvalidURL(f"bad {URL} secret={SECRET}")
+        with mock.patch.object(
+            sys, "stdin", io.StringIO(json.dumps(EVENT))
+        ), mock.patch.object(
+            events, "consume", side_effect=leaky
+        ), redirect_stderr(stderr):
+            self.assertEqual(events.main([]), 3)
+        output = stderr.getvalue()
+        self.assertIn("InvalidURL", output)
+        for forbidden in (SECRET, URL, "capability-token", "Traceback"):
+            self.assertNotIn(forbidden, output)
 
     def test_healthcheck_mode(self) -> None:
         with mock.patch.object(events, "healthcheck", return_value=True):

@@ -9,7 +9,8 @@
 Коды выхода entrypoint:
 - ``0`` - доставлено (2xx);
 - ``3`` - пропущено: 4xx без retry, исчерпаны retryable-попытки, сеть/таймаут,
-  невалидный URL или отсутствующие переменные (шина до-доставит при повторе);
+  битый HTTP-ответ (``http.client.HTTPException``), невалидный URL или
+  отсутствующие переменные (шина до-доставит при повторе);
 - ``2`` - невалидный stdin JSON (постоянная ошибка входа).
 
 Redaction: URL - capability URL, то есть секрет; ни URL, ни его path/query, ни
@@ -18,6 +19,7 @@ Redaction: URL - capability URL, то есть секрет; ни URL, ни ег
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -123,9 +125,11 @@ def post(
         finally:
             exc.close()
         return Response(status, response_headers)
-    except (OSError, ValueError) as exc:
-        # URLError/timeout/reset - OSError; текст исключения содержит URL, поэтому
-        # наружу отдаётся только имя класса.
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        # URLError/timeout/reset - OSError; битый ответ/URL - HTTPException
+        # (InvalidURL, BadStatusLine, IncompleteRead). Текст исключения может
+        # содержать URL (capability-токен), поэтому наружу отдаётся только имя
+        # класса.
         raise TransportError(exc.__class__.__name__) from None
 
 
@@ -228,7 +232,9 @@ def deliver(
             )
         except TransportError as exc:
             error_class = exc.reason
-        except (TimeoutError, OSError) as exc:
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            # HTTPException - не OSError (битый ответ/URL от транспорта);
+            # ловится здесь на случай нестандартного transport-а.
             error_class = _safe_class(exc.__class__.__name__)
 
         if response is not None and 200 <= response.status < 300:
@@ -329,7 +335,13 @@ def main(argv: list[str] | None = None) -> int:
     if event is None:
         _log("no event on stdin - skip")
         return EXIT_SKIPPED
-    return EXIT_DELIVERED if consume(event) else EXIT_SKIPPED
+    try:
+        delivered = consume(event)
+    except Exception as exc:  # noqa: BLE001 - последний барьер: fail-soft exit 3
+        # Текст исключения может содержать URL (capability-токен) - только класс.
+        _log(f"unexpected {_safe_class(exc.__class__.__name__)} - skip")
+        return EXIT_SKIPPED
+    return EXIT_DELIVERED if delivered else EXIT_SKIPPED
 
 
 if __name__ == "__main__":
