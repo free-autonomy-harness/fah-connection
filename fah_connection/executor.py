@@ -87,30 +87,47 @@ def _spawn_kwargs() -> dict[str, Any]:
     return {}  # pragma: no cover - шина работает на POSIX
 
 
-def _kill_process_group(process: subprocess.Popen[str]) -> None:
+def _kill_process_group(process: subprocess.Popen[str], pgid: int | None) -> None:
     """SIGKILL группе процессов модуля: дети entrypoint не переживают таймаут.
 
-    ``start_new_session=True`` делает pid лидера группой; killpg бьёт по всей
-    группе. Если процесс уже мёртв/не лидер (защита от killpg своей же группы),
-    убивается только прямой процесс.
+    ``pgid`` снимается сразу после спавна (``start_new_session=True`` делает pid
+    лидера группой). К моменту таймаута лидер может быть уже reap'нут
+    ``communicate()``: ``getpgid(pid)`` тогда отвечает ProcessLookupError, хотя
+    внуки живы и держат pipe. Поэтому убиваем по сохранённой группе.
+
+    ``getpgid`` используется только как живая проверка «не своя группа»: если
+    лидер ещё жив и оказался в группе шины (``start_new_session`` не сработал),
+    killpg убил бы саму шину, и убивается только прямой процесс.
     """
 
     if os.name == "posix":
-        try:
-            pgid = os.getpgid(process.pid)
-        except OSError:
-            pgid = None
-        if pgid == process.pid:
+        own_group = os.getpgrp()
+        if process.poll() is None:
+            try:
+                if os.getpgid(process.pid) == own_group:
+                    pgid = None
+            except OSError:
+                pass
+        if pgid is not None and pgid != own_group:
             try:
                 os.killpg(pgid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                pass  # группа уже пуста: добивать нечего
             except OSError:
-                process.kill()
+                try:
+                    process.kill()
+                except OSError:
+                    pass
         else:
-            process.kill()
+            try:
+                process.kill()
+            except OSError:
+                pass
     else:  # pragma: no cover - шина работает на POSIX
-        process.kill()
+        try:
+            process.kill()
+        except OSError:
+            pass
     try:
         process.wait(timeout=PROCESS_REAP_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL не игнорируется
@@ -148,17 +165,25 @@ def run_entrypoint(
         )
     except (OSError, ValueError):
         return RunResult("error")
+    # start_new_session=True (POSIX) делает лидера сессии и группы её pid.
+    # Запоминаем группу сразу: после таймаута communicate() лидер может быть
+    # уже reap'нут, и getpgid(pid) больше не ответит (F1).
+    pgid = process.pid if os.name == "posix" else None
     with process:
         try:
             stdout, stderr = process.communicate(
                 input=json.dumps(dict(event), ensure_ascii=False), timeout=timeout
             )
         except subprocess.TimeoutExpired:
-            _kill_process_group(process)
+            _kill_process_group(process, pgid)
             return RunResult("timeout")
         except (OSError, ValueError):
-            _kill_process_group(process)
+            _kill_process_group(process, pgid)
             return RunResult("error")
+        except BaseException:
+            # Ctrl-C/SystemExit: сначала убираем дерево модуля, потом пробрасываем.
+            _kill_process_group(process, pgid)
+            raise
     if process.returncode == 0:
         status = "delivered"
     elif process.returncode == EXIT_SKIPPED:

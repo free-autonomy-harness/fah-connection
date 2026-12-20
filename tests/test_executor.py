@@ -119,6 +119,28 @@ class RunEntrypointTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
+    def _assert_pid_dead(self, pid: int, message: str) -> None:
+        """Дождаться смерти pid (зомби считается мёртвым) или провалить тест."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            # Зомби уже мёртв: ждём только прекращения исполнения.
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2]
+            except OSError:
+                return
+            if state == "Z":
+                return
+            time.sleep(0.02)
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            return
+        self.fail(message)
+
     def test_run_entrypoint_delivered_and_passes_json_stdin_and_filtered_env(self) -> None:
         self._write_script(
             "run.py",
@@ -220,40 +242,60 @@ class RunEntrypointTests(unittest.TestCase):
             "time.sleep(30)\n",
         )
         module = _make_module()
-        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=0.3)
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=1.0)
         self.assertEqual(result.status, "timeout")
-        pid = int((self.module_dir / "child_pid.txt").read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 5
-        alive = True
-        while time.monotonic() < deadline:
+        pid_file = self.module_dir / "child_pid.txt"
+        self.assertTrue(pid_file.exists(), "entrypoint did not write the child pid")
+        self._assert_pid_dead(int(pid_file.read_text(encoding="utf-8")), "child survived")
+
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-tree check needs POSIX /proc",
+    )
+    def test_run_entrypoint_timeout_kills_grandchild_after_leader_exited(self) -> None:
+        # F1: entrypoint выходит, оставив ребёнка с открытым унаследованным pipe.
+        # К моменту таймаута лидер может быть уже reap'нут (в среде ревьюера
+        # communicate() на таймауте успевает сделать poll), и getpgid(pid)
+        # отвечает ProcessLookupError. Группа сохранена при спавне, поэтому
+        # killpg по ней всё равно обязан убить ребёнка.
+        self._write_script(
+            "run.py",
+            "import os, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "with open('child_pid.txt', 'w') as handle:\n"
+            "    handle.write(str(child.pid))\n"
+            "os._exit(0)\n",
+        )
+        module = _make_module()
+        real_communicate = subprocess.Popen.communicate
+
+        def communicate_polling_on_timeout(process: subprocess.Popen, *args, **kwargs):
             try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            # Зомби уже мёртв: ждём только прекращения исполнения.
-            try:
-                state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2]
-            except OSError:
-                alive = False
-                break
-            if state == "Z":
-                alive = False
-                break
-            time.sleep(0.02)
-        if alive:
-            os.kill(pid, 9)
-            self.fail("grandchild survived the timeout kill")
+                return real_communicate(process, *args, **kwargs)
+            except subprocess.TimeoutExpired:
+                # Воспроизводим F1 детерминированно: лидер reap'нут до kill.
+                process.poll()
+                raise
+
+        with mock.patch.object(
+            subprocess.Popen, "communicate", communicate_polling_on_timeout
+        ):
+            result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=1.0)
+        self.assertEqual(result.status, "timeout")
+        pid_file = self.module_dir / "child_pid.txt"
+        self.assertTrue(pid_file.exists(), "entrypoint did not write the grandchild pid")
+        self._assert_pid_dead(
+            int(pid_file.read_text(encoding="utf-8")), "grandchild survived the timeout kill"
+        )
 
     @unittest.skipUnless(
         os.name == "posix" and Path("/proc/self/stat").exists(),
         "process-group guard check needs POSIX /proc",
     )
-    def test_run_entrypoint_timeout_without_own_group_kills_only_direct_process(
-        self,
-    ) -> None:
-        # getpgid(pid) != pid (процесс не лидер группы): killpg запрещён, иначе
-        # можно убить группу самой шины; прямой процесс должен быть убит и reap'нут.
+    def test_run_entrypoint_timeout_never_kills_the_bus_own_group(self) -> None:
+        # Живая проверка: если лидер (вопреки start_new_session) оказался в
+        # группе шины, killpg запрещён, иначе шина убьёт саму себя; прямой
+        # процесс при этом должен быть убит и reap'нут.
         self._write_script(
             "run.py",
             "import os, time\n"
@@ -263,14 +305,31 @@ class RunEntrypointTests(unittest.TestCase):
         )
         module = _make_module()
         with mock.patch(
-            "fah_connection.executor.os.getpgid", return_value=os.getpid()
+            "fah_connection.executor.os.getpgid", return_value=os.getpgrp()
         ), mock.patch("fah_connection.executor.os.killpg") as mock_killpg:
-            result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=0.5)
+            result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=1.0)
         self.assertEqual(result.status, "timeout")
         mock_killpg.assert_not_called()
         pid = int((self.module_dir / "pid.txt").read_text(encoding="utf-8"))
         self.assertFalse((self.module_dir / "survived.txt").exists())
         self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-tree check needs POSIX /proc",
+    )
+    def test_run_entrypoint_keyboard_interrupt_kills_process_group_and_reraises(self) -> None:
+        self._write_script("run.py", "import time\ntime.sleep(30)\n")
+        module = _make_module()
+        real_kill = executor._kill_process_group
+        with mock.patch.object(
+            subprocess.Popen, "communicate", side_effect=KeyboardInterrupt
+        ), mock.patch(
+            "fah_connection.executor._kill_process_group", wraps=real_kill
+        ) as mock_kill:
+            with self.assertRaises(KeyboardInterrupt):
+                executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        mock_kill.assert_called_once()
 
 
 class CheckHealthTests(unittest.TestCase):
