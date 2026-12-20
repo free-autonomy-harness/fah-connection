@@ -24,6 +24,12 @@
       "repo": "free-autonomy-harness/fah-connection",
       "manifest": "modules/webhook-notify/module.yml",
       "enabled": true
+    },
+    {
+      "name": "telegram-digest",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "modules/telegram-digest/module.yml",
+      "enabled": false
     }
   ]
 }
