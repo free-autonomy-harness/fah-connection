@@ -62,6 +62,12 @@ class AckRecord:
         }
 
 
+def _sleep(seconds: float) -> None:
+    """Единственная точка сна шины: тесты подменяют её, а не глобальный time."""
+
+    time.sleep(seconds)
+
+
 @dataclass(frozen=True)
 class PublishResult:
     append: AppendResult
@@ -108,7 +114,7 @@ class EventBus:
             except OSError as exc:
                 last_os_error = exc
                 if attempt + 1 < attempts:
-                    time.sleep(READ_BACK_BACKOFF_SECONDS * (2**attempt))
+                    _sleep(READ_BACK_BACKOFF_SECONDS * (2**attempt))
         if last_os_error is not None:
             raise EventStoreError(
                 f"read-back failed after {attempts} attempts: "
@@ -290,7 +296,7 @@ class EventBus:
                     raise TimeoutError(
                         f"timed out waiting for delivery ledger lock after {wait_timeout:.2f}s"
                     ) from exc
-                time.sleep(min(step, remaining))
+                _sleep(min(step, remaining))
                 step = min(step * 2, 0.05)
 
     @staticmethod

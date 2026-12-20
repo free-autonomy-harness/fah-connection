@@ -218,7 +218,7 @@ class StoreFirstTest(BusTestCase):
             return real_read()
 
         with mock.patch.object(self.store, "read_events", side_effect=flaky_read), \
-             mock.patch.object(bus_module.time, "sleep") as sleep_mock:
+             mock.patch.object(bus_module, "_sleep") as sleep_mock:
             result = bus.publish(dict(EVENT, id="read-back-retry-ok"))
 
         self.assertEqual(calls, 3)
@@ -236,7 +236,7 @@ class StoreFirstTest(BusTestCase):
         with mock.patch.object(
             self.store, "read_events", side_effect=OSError("disk offline")
         ) as read_mock, \
-             mock.patch.object(bus_module.time, "sleep") as sleep_mock, \
+             mock.patch.object(bus_module, "_sleep") as sleep_mock, \
              redirect_stderr(stderr):
             result = bus.publish(dict(EVENT, id="read-back-oserror"))
 
