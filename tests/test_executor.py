@@ -245,6 +245,33 @@ class RunEntrypointTests(unittest.TestCase):
             os.kill(pid, 9)
             self.fail("grandchild survived the timeout kill")
 
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-group guard check needs POSIX /proc",
+    )
+    def test_run_entrypoint_timeout_without_own_group_kills_only_direct_process(
+        self,
+    ) -> None:
+        # getpgid(pid) != pid (процесс не лидер группы): killpg запрещён, иначе
+        # можно убить группу самой шины; прямой процесс должен быть убит и reap'нут.
+        self._write_script(
+            "run.py",
+            "import os, time\n"
+            "open('pid.txt', 'w').write(str(os.getpid()))\n"
+            "time.sleep(5)\n"
+            "open('survived.txt', 'w').write('yes')\n",
+        )
+        module = _make_module()
+        with mock.patch(
+            "fah_connection.executor.os.getpgid", return_value=os.getpid()
+        ), mock.patch("fah_connection.executor.os.killpg") as mock_killpg:
+            result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=0.5)
+        self.assertEqual(result.status, "timeout")
+        mock_killpg.assert_not_called()
+        pid = int((self.module_dir / "pid.txt").read_text(encoding="utf-8"))
+        self.assertFalse((self.module_dir / "survived.txt").exists())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+
 
 class CheckHealthTests(unittest.TestCase):
     def setUp(self) -> None:
