@@ -42,6 +42,27 @@ class RepositoryRegistryTest(unittest.TestCase):
         hello = next(entry for entry in registry.entries if entry.name == "hello-export")
         self.assertTrue(hello.effective_enabled)
 
+    def test_t121_trio_enabled_flags_are_consistent_with_manifests(self) -> None:
+        # Трио примеров T121 (#13 webhook-notify, #14 telegram-digest,
+        # #15 github-issue-sync): флаг реестра и флаг манифеста не должны
+        # расходиться незаметно - effective_enabled = registry AND manifest.
+        registry = ModuleRegistry.load(ROOT / "modules.json")
+        entries = {entry.name: entry for entry in registry.entries}
+        expected = {
+            # включён: готов к работе
+            "webhook-notify": True,
+            # намеренно выключен: дублировал бы сообщения telegram-коннектора
+            # на том же чате (см. modules/telegram-digest/README.md)
+            "telegram-digest": False,
+            # включён: dry-run по умолчанию, live только при MODE=live
+            "github-issue-sync": True,
+        }
+        for name, enabled in expected.items():
+            entry = entries[name]
+            self.assertEqual(entry.enabled, enabled, f"{name}: modules.json")
+            self.assertEqual(entry.module.enabled, enabled, f"{name}: module.yml")
+            self.assertEqual(entry.effective_enabled, enabled, f"{name}: effective_enabled")
+
     def test_registry_entries_have_exactly_the_canonical_keys(self) -> None:
         document = json.loads((ROOT / "modules.json").read_text(encoding="utf-8"))
         self.assertEqual(set(document), {"version", "modules"})

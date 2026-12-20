@@ -21,8 +21,10 @@
 1. Выставить `FAH_ISSUE_SYNC_MODE=dry-run` и посмотреть план в выводе шины:
    `repo`, `key` маркера, `title`, `action=would-create`. Dry-run **полностью
    офлайн** — ни одного HTTP-запроса (даже GET для дедупа).
-2. Убедиться в плане, выставить `FAH_ISSUE_SYNC_MODE=live` и включить модуль в
-   `modules.json` (по умолчанию запись `disabled`).
+2. Убедиться в плане и выставить `FAH_ISSUE_SYNC_MODE=live` (+ `GITHUB_TOKEN`).
+   Модуль уже `enabled: true` и в `modules.json`, и в `module.yml`; итоговый флаг -
+   конъюнкция (`RegistryEntry.effective_enabled`), поэтому выключать его нужно
+   в обоих файлах.
 
 Без `FAH_ISSUE_SYNC_MODE` шина ставит модулю `missing-secrets` и не запускает
 его; код модуля при этом по умолчанию тоже `dry-run` (fail-safe).
