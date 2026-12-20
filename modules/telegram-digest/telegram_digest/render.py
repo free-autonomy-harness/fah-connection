@@ -101,15 +101,84 @@ def render_digest(
     return _truncate("\n".join(lines), limit)
 
 
+ELLIPSIS = "…"
+_TOGGLE_MARKERS = frozenset("*_~`")
+_OPENERS = {"[": "]", "(": ")"}
+_CLOSERS = {closer: opener for opener, closer in _OPENERS.items()}
+
+
+def _cut_at_boundary(text: str, budget: int) -> str:
+    """Взять префикс до budget, по возможности по границе строки, затем слова."""
+    if budget <= 0:
+        return ""
+    candidate = text[:budget]
+    for separator in ("\n", " "):
+        position = candidate.rfind(separator)
+        if position >= max(1, budget // 2):
+            return candidate[:position]
+    return candidate
+
+
+def _balance_markup(text: str) -> str:
+    """Убрать непарные маркеры MarkdownV2, не увеличивая строку.
+
+    Экранированные символы (``\\X``) не считаются разметкой. Пара понимается
+    как в MarkdownV2: ``*``, ``_``, ``~`` и ``` `` ``` - парные переключатели,
+    ``[``/``]`` и ``(``/``)`` - открывающая/закрывающая пара. Непарные маркеры
+    (и открывающие, и закрывающие) удаляются: лимит длины сохраняется, а
+    Telegram не получает невалидную разметку.
+    """
+    chunks: list[str] = []
+    stack: list[tuple[str, int]] = []
+    dropped: set[int] = set()
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            if i + 1 < len(text):
+                chunks.append(text[i : i + 2])
+            else:
+                dropped.add(len(chunks))
+                chunks.append(char)
+            i += 2
+            continue
+        if char in _TOGGLE_MARKERS:
+            if stack and stack[-1][0] == char:
+                stack.pop()
+            else:
+                stack.append((char, len(chunks)))
+            chunks.append(char)
+        elif char in _OPENERS:
+            stack.append((char, len(chunks)))
+            chunks.append(char)
+        elif char in _CLOSERS:
+            if stack and stack[-1][0] == _CLOSERS[char]:
+                stack.pop()
+                chunks.append(char)
+            else:
+                dropped.add(len(chunks))
+                chunks.append(char)
+        else:
+            chunks.append(char)
+        i += 1
+    dropped.update(position for _, position in stack)
+    return "".join(chunk for position, chunk in enumerate(chunks) if position not in dropped)
+
+
 def _truncate(text: str, limit: int) -> str:
-    """Жёсткая обрезка до limit символов с '…' и без висячего escape-слэша."""
+    """Обрезка до limit символов с '…' по границе строки/слова.
+
+    Результат остаётся валидным MarkdownV2: висячий escape-слэш и непарные
+    маркеры снимаются, чтобы Telegram не ответил 400 "can't parse entities"
+    и дайджест не ретраился вечно.
+    """
     if limit <= 0:
         return ""
     if len(text) <= limit:
         return text
-    cut = text[: max(0, limit - 1)]
+    cut = _cut_at_boundary(text, limit - 1).rstrip()
     trailing_backslashes = len(cut) - len(cut.rstrip("\\"))
     if trailing_backslashes % 2:
         # Не оставляем непарный '\': он экранировал бы '…' вместо себя.
         cut = cut[:-1]
-    return cut + "…"
+    return _balance_markup(cut) + ELLIPSIS

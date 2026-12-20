@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -192,6 +193,99 @@ class RenderTest(unittest.TestCase):
         self.assertLessEqual(len(text), send.MAX_TEXT_LENGTH)
         self.assertTrue(text.endswith("…"))
         self.assertFalse(text.endswith("\\…"))
+
+
+def mdv2_problems(text: str) -> list[str]:
+    """Оракул: непарные MarkdownV2-маркеры и висячий escape в строке."""
+    problems: list[str] = []
+    stack: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            if index + 1 >= len(text):
+                problems.append("dangling escape")
+                break
+            index += 2
+            continue
+        if char in "*_~`":
+            if stack and stack[-1] == char:
+                stack.pop()
+            else:
+                stack.append(char)
+        elif char in "[(":
+            stack.append(char)
+        elif char in "])":
+            opener = "[" if char == "]" else "("
+            if stack and stack[-1] == opener:
+                stack.pop()
+            else:
+                problems.append(f"unpaired {char}")
+        index += 1
+    problems.extend(f"unpaired {opener}" for opener in stack)
+    return problems
+
+
+class TruncateTest(unittest.TestCase):
+    def test_truncate_prefers_line_then_word_boundary(self) -> None:
+        self.assertEqual(render._truncate("first line\nsecond line", 15), "first line…")
+        self.assertEqual(render._truncate("alpha beta gamma", 12), "alpha beta…")
+        self.assertEqual(render._truncate("abcdefghij", 5), "abcd…")
+
+    def test_truncate_keeps_the_limit_and_ellipsis(self) -> None:
+        for limit in range(1, 30):
+            with self.subTest(limit=limit):
+                result = render._truncate("x" * 100, limit)
+                self.assertLessEqual(len(result), limit)
+                self.assertTrue(result.endswith("…"))
+        self.assertEqual(render._truncate("abc", 0), "")
+
+    def test_truncate_never_leaves_an_unpaired_bold_marker(self) -> None:
+        # Регрессия F1: разрез внутри '*...*' оставлял непарный '*'.
+        text = "📬 *FAH digest* · окно"
+        for limit in range(0, len(text) + 1):
+            with self.subTest(limit=limit):
+                self.assertEqual(mdv2_problems(render._truncate(text, limit)), [])
+
+    def test_fuzz_unpaired_markers_are_balanced(self) -> None:
+        rng = random.Random(12114)
+        alphabet = list("*_[]()~`") + list("abc 12") + ["\\", "\n", "```"]
+        for case in range(600):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 90)))
+            limit = rng.randint(0, len(text) + 5)
+            with self.subTest(case=case, text=text, limit=limit):
+                result = render._truncate(text, limit)
+                self.assertLessEqual(len(result), limit)
+                if limit <= 0:
+                    self.assertEqual(result, "")
+                elif len(text) <= limit:
+                    self.assertEqual(result, text)
+                else:
+                    self.assertTrue(result.endswith("…"))
+                    self.assertEqual(mdv2_problems(result), [])
+
+    def test_every_limit_of_a_real_digest_is_balanced(self) -> None:
+        pending = []
+        for kind in ("agent_failed", "daily_digest", "publish_dispatched", "export_completed"):
+            for index in range(5):
+                pending.append(
+                    state.summary(
+                        make_event(
+                            kind,
+                            event_id=f"md-{kind}-{index}",
+                            title="тик * и [скобка] (и `бэктик` ~ " * 8,
+                            detail="line one\nline two *",
+                            url="https://example.test/a_(b)*c",
+                        )
+                    )
+                )
+        full = render.render_digest(pending, window_started=0.0, now=3600.0)
+        self.assertGreater(len(full), 500)
+        for limit in range(1, len(full) + 1):
+            with self.subTest(limit=limit):
+                result = render._truncate(full, limit)
+                self.assertLessEqual(len(result), limit)
+                self.assertEqual(mdv2_problems(result), [])
 
 
 class StateFailSafeTest(unittest.TestCase):
