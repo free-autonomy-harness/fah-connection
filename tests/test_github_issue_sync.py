@@ -319,14 +319,44 @@ class LiveTest(unittest.TestCase):
         self.assertIn("page=2", transport.calls[1]["url"])
         self.assertIn("noop", out)
 
-    def test_pagination_stops_after_two_pages(self) -> None:
+    def test_pagination_finds_marker_beyond_second_page(self) -> None:
+        page = [{"number": i, "body": "no marker"} for i in range(1, 101)]
+        old_body = render.issue_body(
+            dict(EVENT, title="old title"), synced_at="2020-01-01T00:00:00.000Z"
+        )
+        third = [{"number": 101, "body": old_body}]
+        transport = FakeTransport([ok(page), ok(page), ok(third), ok({"number": 101})])
+        code, out, _, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [call["method"] for call in transport.calls], ["GET", "GET", "GET", "PATCH"]
+        )
+        self.assertIn("page=3", transport.calls[2]["url"])
+        self.assertEqual(
+            transport.calls[3]["url"], "https://api.github.com/repos/owner/repo/issues/101"
+        )
+        self.assertIn("updated issue #101", out)
+
+    def test_pagination_walks_until_empty_page(self) -> None:
         page = [{"number": i, "body": "no marker"} for i in range(100)]
-        transport = FakeTransport([ok(page), ok(page), ok({"number": 9}, status=201)])
+        transport = FakeTransport(
+            [ok(page), ok(page), ok([]), ok({"number": 9}, status=201)]
+        )
         code, _, _, _ = run_event(EVENT, dict(LIVE_ENV), transport)
         self.assertEqual(code, 0)
         get_urls = [call["url"] for call in transport.calls if call["method"] == "GET"]
-        self.assertEqual(len(get_urls), 2)
-        self.assertNotIn("page=3", " ".join(get_urls))
+        self.assertEqual(len(get_urls), 3)
+        for page_number, url in enumerate(get_urls, start=1):
+            self.assertIn(f"page={page_number}", url)
+        self.assertEqual(transport.calls[-1]["method"], "POST")
+
+    def test_pagination_stops_on_short_page(self) -> None:
+        transport = FakeTransport(
+            [ok([{"number": 1, "body": "no marker"}] * 50), ok({"number": 9}, status=201)]
+        )
+        code, _, _, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 0)
+        self.assertEqual([call["method"] for call in transport.calls], ["GET", "POST"])
 
     def test_live_without_token_skips_without_calls(self) -> None:
         transport = FakeTransport([])
@@ -372,8 +402,8 @@ class RetryTest(unittest.TestCase):
         )
         self.assertEqual(sleeps, [0.5])
 
-    def test_no_retry_on_401_403_404(self) -> None:
-        for status in (401, 403, 404):
+    def test_no_retry_on_401_404(self) -> None:
+        for status in (401, 404):
             transport = FakeTransport([ok({"message": "nope"}, status=status)])
             with self.assertRaises(github.ApiError) as caught:
                 github.request(
@@ -382,6 +412,47 @@ class RetryTest(unittest.TestCase):
                 )
             self.assertEqual(caught.exception.status, status)
             self.assertEqual(len(transport.calls), 1)
+
+    def test_403_without_retry_after_is_terminal(self) -> None:
+        # 403 без Retry-After - это права/доступ, а не secondary rate limit.
+        transport = FakeTransport([ok({"message": "nope"}, status=403)])
+        with self.assertRaises(github.ApiError) as caught:
+            github.request(
+                "GET", "https://api.github.com/x", headers={},
+                transport=transport, sleep=lambda _: self.fail("must not sleep"),
+            )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_403_secondary_rate_limit_honors_retry_after(self) -> None:
+        transport = FakeTransport(
+            [ok({}, status=403, headers={"Retry-After": "3"}), ok([])]
+        )
+        sleeps: list[float] = []
+        result = github.request(
+            "GET", "https://api.github.com/x", headers={}, transport=transport,
+            sleep=sleeps.append,
+        )
+        self.assertEqual(result, [])
+        self.assertEqual(sleeps, [3.0])
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_403_retry_is_bounded_and_capped(self) -> None:
+        transport = FakeTransport(
+            [
+                ok({}, status=403, headers={"Retry-After": "999"}),
+                ok({}, status=403, headers={"Retry-After": "999"}),
+            ]
+        )
+        sleeps: list[float] = []
+        with self.assertRaises(github.ApiError) as caught:
+            github.request(
+                "GET", "https://api.github.com/x", headers={}, transport=transport,
+                sleep=sleeps.append,
+            )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(sleeps, [10.0])
+        self.assertEqual(len(transport.calls), 2)
 
     def test_5xx_exhausts_attempts(self) -> None:
         transport = FakeTransport([ok({}, status=503), ok({}, status=503)])

@@ -21,7 +21,6 @@ REQUEST_TIMEOUT = 5.0
 MAX_ATTEMPTS = 2
 RETRY_BACKOFF_SECONDS = 0.5
 MAX_RETRY_AFTER_SECONDS = 10
-MAX_PAGES = 2
 PER_PAGE = 100
 
 
@@ -67,8 +66,11 @@ def default_transport(
         return Response(int(exc.code), payload, dict(exc.headers or {}))
 
 
-def _retry_after(headers: Mapping[str, str], default: float) -> float:
+def _retry_after(headers: Mapping[str, str], default: float | None = None) -> float | None:
+    """Retry-After из заголовков: целые секунды, 0..MAX, иначе default."""
     value = headers.get("Retry-After") or headers.get("retry-after")
+    if value is None:
+        return default
     try:
         seconds = int(str(value).strip())
     except (TypeError, ValueError):
@@ -86,7 +88,7 @@ def request(
     sleep: Callable[[float], None] = time.sleep,
     attempts: int = MAX_ATTEMPTS,
 ) -> Any:
-    """HTTP-запрос с retry на 429/5xx/сеть; JSON-ответ или ApiError."""
+    """HTTP-запрос с retry на 429/403 (secondary rate limit)/5xx/сеть; JSON или ApiError."""
     send = transport or default_transport
     attempts = max(1, attempts)
     last_status: int | None = None
@@ -111,8 +113,16 @@ def request(
                 raise ApiError(status, "malformed response body") from None
         last_status = status
         if status == 429 and attempt < attempts:
-            sleep(_retry_after(response.headers, RETRY_BACKOFF_SECONDS))
+            wait = _retry_after(response.headers, RETRY_BACKOFF_SECONDS)
+            sleep(RETRY_BACKOFF_SECONDS if wait is None else wait)
             continue
+        if status == 403 and attempt < attempts:
+            # Secondary rate limit: GitHub отвечает 403 с Retry-After.
+            # Без заголовка 403 считается терминальным (права/доступ).
+            wait = _retry_after(response.headers)
+            if wait is not None:
+                sleep(wait)
+                continue
         if 500 <= status < 600 and attempt < attempts:
             sleep(RETRY_BACKOFF_SECONDS * attempt)
             continue
@@ -142,21 +152,21 @@ def list_issues(
     *,
     transport: Transport | None = None,
     sleep: Callable[[float], None] = time.sleep,
-    max_pages: int = MAX_PAGES,
 ) -> list[dict[str, Any]]:
-    """GET issues (state=all) не более max_pages страниц по 100."""
+    """GET issues (state=all) по 100 на страницу, пока страница не пустая/неполная."""
     items: list[dict[str, Any]] = []
-    for page in range(1, max(1, max_pages) + 1):
+    page = 1
+    while True:
         url = f"{issues_url(repo)}?state=all&per_page={PER_PAGE}&page={page}"
         payload = request(
             "GET", url, headers=auth_headers(token), transport=transport, sleep=sleep
         )
         if not isinstance(payload, list):
             raise ApiError(None, "malformed issues list")
-        page_items = [item for item in payload if isinstance(item, dict)]
-        items.extend(page_items)
+        items.extend(item for item in payload if isinstance(item, dict))
         if len(payload) < PER_PAGE:
             break
+        page += 1
     return items
 
 
