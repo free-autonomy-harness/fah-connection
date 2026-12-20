@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -185,7 +186,7 @@ class RunEntrypointTests(unittest.TestCase):
         dir_module = _make_module(entrypoint="subdir")
         (self.module_dir / "subdir").mkdir()
 
-        with mock.patch("fah_connection.executor.subprocess.run") as mock_run:
+        with mock.patch("fah_connection.executor.subprocess.Popen") as mock_popen:
             self.assertEqual(
                 executor.run_entrypoint(traversal_module, self.module_dir, {}).status, "error"
             )
@@ -195,16 +196,54 @@ class RunEntrypointTests(unittest.TestCase):
             self.assertEqual(
                 executor.run_entrypoint(dir_module, self.module_dir, {}).status, "error"
             )
-            mock_run.assert_not_called()
+            mock_popen.assert_not_called()
 
     def test_run_entrypoint_oserror_returns_error(self) -> None:
         self._write_script("run.py", "pass\n")
         module = _make_module()
         with mock.patch(
-            "fah_connection.executor.subprocess.run", side_effect=OSError("spawn failed")
+            "fah_connection.executor.subprocess.Popen", side_effect=OSError("spawn failed")
         ):
             result = executor.run_entrypoint(module, self.module_dir, {})
         self.assertEqual(result.status, "error")
+
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-tree check needs POSIX /proc",
+    )
+    def test_run_entrypoint_timeout_kills_the_whole_process_group(self) -> None:
+        self._write_script(
+            "run.py",
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "open('child_pid.txt', 'w').write(str(child.pid))\n"
+            "time.sleep(30)\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=0.3)
+        self.assertEqual(result.status, "timeout")
+        pid = int((self.module_dir / "child_pid.txt").read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            # Зомби уже мёртв: ждём только прекращения исполнения.
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2]
+            except OSError:
+                alive = False
+                break
+            if state == "Z":
+                alive = False
+                break
+            time.sleep(0.02)
+        if alive:
+            os.kill(pid, 9)
+            self.fail("grandchild survived the timeout kill")
 
 
 class CheckHealthTests(unittest.TestCase):

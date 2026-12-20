@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DISPATCH_TIMEOUT_SECONDS = 30.0
 HEALTHCHECK_TIMEOUT_SECONDS = 5.0
+# Сколько ждать reap прямого процесса после SIGKILL группе (он умирает сразу).
+PROCESS_REAP_TIMEOUT_SECONDS = 5.0
 # Код выхода entrypoint: consume вернул False (событие не доставлено, не ошибка).
 EXIT_SKIPPED = 3
 
@@ -77,6 +80,43 @@ def redact(text: str, secret_values: Iterable[str]) -> str:
     return result
 
 
+def _spawn_kwargs() -> dict[str, Any]:
+    """Entrypoint — лидер своей сессии, чтобы таймаут убивал всё его дерево."""
+    if os.name == "posix":
+        return {"start_new_session": True}
+    return {}  # pragma: no cover - шина работает на POSIX
+
+
+def _kill_process_group(process: subprocess.Popen[str]) -> None:
+    """SIGKILL группе процессов модуля: дети entrypoint не переживают таймаут.
+
+    ``start_new_session=True`` делает pid лидера группой; killpg бьёт по всей
+    группе. Если процесс уже мёртв/не лидер (защита от killpg своей же группы),
+    убивается только прямой процесс.
+    """
+
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(process.pid)
+        except OSError:
+            pgid = None
+        if pgid == process.pid:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                process.kill()
+        else:
+            process.kill()
+    else:  # pragma: no cover - шина работает на POSIX
+        process.kill()
+    try:
+        process.wait(timeout=PROCESS_REAP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL не игнорируется
+        pass
+
+
 def run_entrypoint(
     module: Any,
     module_dir: str | Path,
@@ -94,28 +134,38 @@ def run_entrypoint(
         return RunResult("error")
     source = os.environ if parent_env is None else parent_env
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, str(entrypoint)],
             cwd=directory,
             env=module_env(module, directory, source),
-            input=json.dumps(dict(event), ensure_ascii=False),
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            **_spawn_kwargs(),
         )
-    except subprocess.TimeoutExpired:
-        return RunResult("timeout")
     except (OSError, ValueError):
         return RunResult("error")
-    if completed.returncode == 0:
+    with process:
+        try:
+            stdout, stderr = process.communicate(
+                input=json.dumps(dict(event), ensure_ascii=False), timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process)
+            return RunResult("timeout")
+        except (OSError, ValueError):
+            _kill_process_group(process)
+            return RunResult("error")
+    if process.returncode == 0:
         status = "delivered"
-    elif completed.returncode == EXIT_SKIPPED:
+    elif process.returncode == EXIT_SKIPPED:
         status = "skipped"
     else:
         status = "error"
-    return RunResult(status, completed.stdout or "", completed.stderr or "")
+    return RunResult(status, stdout or "", stderr or "")
 
 
 def _http_healthy(target: Mapping[str, Any]) -> bool:

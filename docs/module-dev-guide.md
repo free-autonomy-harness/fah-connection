@@ -18,7 +18,8 @@ subprocess-ом (`fah_connection/executor.py`), поэтому:
   которые вы объявили в `required_secrets`; остальной environ шины (включая
   токены других модулей) не передаётся;
 - таймауты: 30 с на entrypoint, 5 с на command-healthcheck (http/tcp — из
-  манифеста); по таймауту процесс убивается;
+  манифеста); по таймауту убивается вся группа процессов модуля (entrypoint
+  и порождённые им дети), а не только прямой процесс;
 - коды выхода entrypoint: `0` — доставлено, `3` — пропущено (это не ошибка),
   любой другой код или таймаут/падение — статус `error`/`timeout` в результате;
   шина продолжает работу остальных модулей.
@@ -83,12 +84,14 @@ cp -r modules/_template modules/my-module
    ```bash
    export FAH_EVENT_STORE="$(mktemp -d)/events.jsonl"
    export FAH_MODULES="$PWD/modules.json"
-   EVENT_JSON='{"type": "daily_digest", "title": "local run"}' \
-     python3 -m fah_connection.bus
+   python3 -m fah_connection.bus --event examples/daily_digest.json
    ```
 
-   `--event <file>` как более удобная форма появится в bus-части T120
-   (сейчас bus принимает событие через `EVENT_JSON`).
+   `--event` принимает файл, inline JSON-объект или `-` (stdin):
+   `python3 -m fah_connection.bus --event '{"type": "daily_digest", "title": "local"}'`.
+   Legacy-форма `EVENT_JSON='...' python3 -m fah_connection.bus` тоже работает;
+   `--dry-run` печатает нормализованное событие, ничего не записывая и не
+   запуская модулей.
 
 9. **Healthcheck-результат** посмотрите глазами: `unhealthy`/`error` модуля не
    должны влиять на остальные.
@@ -158,6 +161,12 @@ cp -r modules/_template modules/my-module
 «Ack» модуля — это exit code `0` и запись `delivered` в ledger. Если ваш
 модуль сделал работу, но упал после неё, он может быть вызван повторно:
 обработка обязана быть идемпотентной (дедуп по `id` события или маркеру).
+
+Каждая попытка доставки пишется в ack-журнал `<store>.acks.jsonl`
+(override: `--ack-log` или `FAH_ACK_LOG`): `identity` события, `module`,
+`status`, `ack` (true только для `delivered`), `duplicate` и время `at`.
+Журнал append-only, уже подтверждённые модули в нём не дублируются, а его
+сбой не отменяет доставку (пишется предупреждение в stderr).
 
 ## Чеклист PR
 
