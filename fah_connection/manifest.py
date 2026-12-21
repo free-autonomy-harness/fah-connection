@@ -143,6 +143,8 @@ def _read_text(path: Path, limit: int) -> str:
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             raw = handle.read(limit + 1)
+    except OSError as exc:
+        raise ManifestError(f"{path}: не читается: {exc}") from exc
     finally:
         if fd >= 0:
             os.close(fd)

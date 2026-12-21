@@ -283,6 +283,8 @@ class ModuleRegistry:
             with os.fdopen(fd, "rb") as handle:
                 fd = -1
                 raw = handle.read(MAX_REGISTRY_BYTES + 1)
+        except OSError as exc:
+            raise RegistryValidationError(f"{path}: cannot read registry: {exc}") from exc
         finally:
             if fd >= 0:
                 os.close(fd)

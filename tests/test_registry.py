@@ -1,6 +1,7 @@
 """Строгий формат modules.json: shape ядра, манифесты рядом, fail-closed."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import tempfile
@@ -8,6 +9,7 @@ import threading
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -190,6 +192,42 @@ class RegistryStrictnessTest(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "ModuleRegistry.load blocked on a FIFO")
         self.assertEqual(len(outcome), 1)
         self.assertIsInstance(outcome[0], RegistryValidationError)
+
+    def test_directory_registry_is_rejected_as_non_regular(self) -> None:
+        # S_ISREG-гейт: каталог не должен давать сырой IsADirectoryError.
+        directory = self.base / "modules.json"
+        directory.mkdir()
+        with self.assertRaises(RegistryValidationError) as caught:
+            ModuleRegistry.load(directory)
+        self.assertIn("regular file", str(caught.exception))
+
+    @unittest.skipUnless(os.path.exists("/dev/zero"), "/dev/zero is POSIX-only")
+    def test_device_registry_is_rejected_as_non_regular(self) -> None:
+        # /dev/zero бесконечен: без S_ISREG он выглядел бы просто «большим».
+        with self.assertRaises(RegistryValidationError) as caught:
+            ModuleRegistry.load("/dev/zero")
+        self.assertIn("regular file", str(caught.exception))
+
+    def test_read_error_is_wrapped_in_registry_validation_error(self) -> None:
+        class EioHandle:
+            def __init__(self, fd: int, mode: str) -> None:
+                self._fd = fd
+
+            def __enter__(self) -> "EioHandle":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                os.close(self._fd)
+
+            def read(self, size: int) -> bytes:
+                raise OSError(errno.EIO, "input/output error")
+
+        path = self.base / "modules.json"
+        path.write_text('{"version": 1, "modules": []}', encoding="utf-8")
+        with mock.patch("fah_connection.modules.os.fdopen", EioHandle):
+            with self.assertRaises(RegistryValidationError) as caught:
+                ModuleRegistry.load(path)
+        self.assertIn("cannot read registry", str(caught.exception))
 
 
 if __name__ == "__main__":
