@@ -1,7 +1,10 @@
 """Строгий контракт module.yml (как scripts/module_manifest.py ядра)."""
 from __future__ import annotations
 
+import os
 import tempfile
+import threading
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -191,6 +194,43 @@ class ManifestStrictnessTest(unittest.TestCase):
                 "argv": ["python3", "run.py", "--healthcheck"],
             },
         ))
+
+    def test_huge_manifest_is_rejected_without_buffering_it(self) -> None:
+        # 256 КБ лимит должен действовать ДО чтения: sparse-файл 64 МБ не
+        # должен оказаться в памяти целиком (иначе adversarial module.yml
+        # на гигабайты убивает процесс по OOM вместо ManifestError).
+        big = self.root / "huge.yml"
+        with big.open("wb") as handle:
+            handle.truncate(64 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ManifestError) as caught:
+                load_manifest(big)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIn("слишком большой", str(caught.exception))
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_manifest_is_rejected_without_blocking(self) -> None:
+        # read_bytes() на FIFO висит навсегда; валидатор обязан отказать.
+        fifo = self.root / "module.yml"
+        os.mkfifo(fifo)
+        outcome: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                load_manifest(fifo)
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcome.append(exc)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "load_manifest blocked on a FIFO")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], ManifestError)
 
 
 if __name__ == "__main__":

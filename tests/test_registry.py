@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import threading
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -152,6 +155,41 @@ class RegistryStrictnessTest(unittest.TestCase):
             ],
         })
         self.assertEqual(len(entries), 2)
+
+    def test_huge_registry_is_rejected_without_buffering_it(self) -> None:
+        # 1 МБ лимит должен действовать ДО чтения: sparse-файл 32 МБ не должен
+        # оказаться в памяти целиком.
+        path = self.base / "modules.json"
+        with path.open("wb") as handle:
+            handle.truncate(32 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(RegistryValidationError) as caught:
+                ModuleRegistry.load(path)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIn("larger than", str(caught.exception))
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_registry_is_rejected_without_blocking(self) -> None:
+        fifo = self.base / "modules.json"
+        os.mkfifo(fifo)
+        outcome: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                ModuleRegistry.load(fifo)
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcome.append(exc)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "ModuleRegistry.load blocked on a FIFO")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], RegistryValidationError)
 
 
 if __name__ == "__main__":

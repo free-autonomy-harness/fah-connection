@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -265,17 +266,36 @@ class ModuleRegistry:
     ) -> "ModuleRegistry":
         return cls(validate_registry(document, registry_dir=registry_dir))
 
+    @staticmethod
+    def _read_registry(path: Path) -> bytes:
+        """Прочитать modules.json с лимитом ДО чтения и без блокировки на FIFO."""
+
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except OSError as exc:
+            raise RegistryValidationError(f"{path}: cannot read registry: {exc}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise RegistryValidationError(
+                    f"{path}: registry is not a regular file (fail-closed)"
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(MAX_REGISTRY_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw) > MAX_REGISTRY_BYTES:
+            raise RegistryValidationError(
+                f"{path}: registry larger than {MAX_REGISTRY_BYTES} bytes (fail-closed)"
+            )
+        return raw
+
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "ModuleRegistry":
         registry_path = Path(path) if path is not None else default_registry_path()
-        try:
-            raw = registry_path.read_bytes()
-        except OSError as exc:
-            raise RegistryValidationError(f"{registry_path}: cannot read registry: {exc}") from exc
-        if len(raw) > MAX_REGISTRY_BYTES:
-            raise RegistryValidationError(
-                f"{registry_path}: registry larger than {MAX_REGISTRY_BYTES} bytes (fail-closed)"
-            )
+        raw = cls._read_registry(registry_path)
         try:
             document = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_json_keys)
         except UnicodeDecodeError as exc:
