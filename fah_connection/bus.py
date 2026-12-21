@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -62,6 +63,12 @@ class AckRecord:
         }
 
 
+def _sleep(seconds: float) -> None:
+    """Единственная точка сна шины: тесты подменяют её, а не глобальный time."""
+
+    time.sleep(seconds)
+
+
 @dataclass(frozen=True)
 class PublishResult:
     append: AppendResult
@@ -108,7 +115,7 @@ class EventBus:
             except OSError as exc:
                 last_os_error = exc
                 if attempt + 1 < attempts:
-                    time.sleep(READ_BACK_BACKOFF_SECONDS * (2**attempt))
+                    _sleep(READ_BACK_BACKOFF_SECONDS * (2**attempt))
         if last_os_error is not None:
             raise EventStoreError(
                 f"read-back failed after {attempts} attempts: "
@@ -290,7 +297,7 @@ class EventBus:
                     raise TimeoutError(
                         f"timed out waiting for delivery ledger lock after {wait_timeout:.2f}s"
                     ) from exc
-                time.sleep(min(step, remaining))
+                _sleep(min(step, remaining))
                 step = min(step * 2, 0.05)
 
     @staticmethod
@@ -405,6 +412,34 @@ class EventBus:
         return self.publish(payload)
 
 
+def _read_event_file(path: Path) -> bytes:
+    """Прочитать файл события с лимитом ДО чтения и без блокировки на FIFO.
+
+    O_NONBLOCK: открытие FIFO не виснет; fstat: FIFO/устройство (/dev/zero)/
+    каталог отвергаются до чтения; read(limit+1): память ограничена лимитом,
+    даже если файл вырос после проверки.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise EventValidationError(f"cannot read event file {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise EventValidationError(f"event path is not a file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_EVENT_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_EVENT_FILE_BYTES:
+        raise EventValidationError(
+            f"event file {path} is larger than {MAX_EVENT_FILE_BYTES} bytes"
+        )
+    return raw
+
+
 def _read_event_source(value: str) -> str:
     """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin)."""
     if value == "-":
@@ -413,14 +448,7 @@ def _read_event_source(value: str) -> str:
     if path.exists() and not path.is_file():
         raise EventValidationError(f"event path is not a file: {path}")
     if path.is_file():
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise EventValidationError(f"cannot read event file {path}: {exc}") from exc
-        if len(raw) > MAX_EVENT_FILE_BYTES:
-            raise EventValidationError(
-                f"event file {path} is larger than {MAX_EVENT_FILE_BYTES} bytes"
-            )
+        raw = _read_event_file(path)
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:

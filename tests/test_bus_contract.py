@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import tracemalloc
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -314,6 +316,43 @@ raise SystemExit(1)
                 "telegram": False,
             },
         )
+
+    def test_huge_event_file_is_rejected_without_buffering_it(self) -> None:
+        # Лимит MAX_EVENT_FILE_BYTES должен действовать ДО чтения: 32 МБ
+        # sparse-файл не должен оказаться в памяти целиком.
+        path = self.base / "huge-event.json"
+        with path.open("wb") as handle:
+            handle.truncate(32 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            code, _, stderr = self.run_main(["--event", str(path)])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(code, 2)
+        self.assertIn("larger than", stderr)
+        self.assertLess(peak, 8 * 1024 * 1024)
+        self.assertFalse(self.store.path.exists())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_event_file_is_rejected_without_blocking(self) -> None:
+        # read() на FIFO висит навсегда: чтение обязано отказать, а не встать.
+        fifo = self.base / "event.fifo"
+        os.mkfifo(fifo)
+        outcome: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                bus_module._read_event_file(fifo)
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcome.append(exc)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "_read_event_file blocked on a FIFO")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], bus_module.EventValidationError)
 
 
 if __name__ == "__main__":
