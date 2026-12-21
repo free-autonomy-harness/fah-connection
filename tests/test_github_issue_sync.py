@@ -275,6 +275,57 @@ class LiveTest(unittest.TestCase):
         self.assertIn("created issue #7", out)
         self.assertNotIn(TOKEN, out + err)
 
+    def test_post_5xx_after_create_recovers_by_marker_without_duplicate(self) -> None:
+        # POST мог примениться, а ответ потеряться: повторять POST нельзя.
+        # После 5xx идёт GET-поиск по маркеру и возвращается существующее issue.
+        current = render.issue_body(EVENT, synced_at="2020-01-01T00:00:00.000Z")
+        transport = FakeTransport(
+            [ok([]), ok({}, status=500), ok([{"number": 7, "body": current}])]
+        )
+        code, out, err, sleeps = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 0)
+        methods = [call["method"] for call in transport.calls]
+        self.assertEqual(methods, ["GET", "POST", "GET"])
+        self.assertEqual(methods.count("POST"), 1)
+        self.assertIn("recovered issue #7", out)
+        self.assertNotIn("created issue", out)
+        self.assertEqual(sleeps, [])
+
+    def test_post_network_error_then_marker_found_returns_existing(self) -> None:
+        current = render.issue_body(EVENT, synced_at="2020-01-01T00:00:00.000Z")
+        transport = FakeTransport(
+            [ok([]), OSError("connection reset"), ok([{"number": 8, "body": current}])]
+        )
+        code, out, _, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 0)
+        methods = [call["method"] for call in transport.calls]
+        self.assertEqual(methods, ["GET", "POST", "GET"])
+        self.assertEqual(methods.count("POST"), 1)
+        self.assertIn("recovered issue #8", out)
+
+    def test_post_failure_without_existing_issue_fails_closed(self) -> None:
+        # Поиск не нашёл issue: повторять POST вслепую нельзя - fail-closed.
+        transport = FakeTransport([ok([]), ok({}, status=502), ok([])])
+        code, out, err, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 3)
+        methods = [call["method"] for call in transport.calls]
+        self.assertEqual(methods, ["GET", "POST", "GET"])
+        self.assertEqual(methods.count("POST"), 1)
+        self.assertIn("502", err)
+        self.assertNotIn("created issue", out)
+
+    def test_post_failure_with_failing_lookup_fails_closed(self) -> None:
+        # GET-проверка сама упала: исходная ошибка POST, ни одного повтора POST.
+        transport = FakeTransport(
+            [ok([]), ok({}, status=503), OSError("down"), OSError("down")]
+        )
+        code, _, err, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 3)
+        methods = [call["method"] for call in transport.calls]
+        self.assertEqual(methods, ["GET", "POST", "GET", "GET"])
+        self.assertEqual(methods.count("POST"), 1)
+        self.assertIn("503", err)
+
     def test_update_patches_only_changed_body(self) -> None:
         old_block = render.managed_block(
             dict(EVENT, title="old title"), synced_at="2020-01-01T00:00:00.000Z"
@@ -416,6 +467,31 @@ class RetryTest(unittest.TestCase):
             sleep=sleeps.append,
         )
         self.assertEqual(sleeps, [0.5])
+
+    def test_non_idempotent_5xx_is_not_retried(self) -> None:
+        # POST с retry=False: ровно одна попытка, без sleep и второго вызова.
+        transport = FakeTransport([ok({}, status=500)])
+        sleeps: list[float] = []
+        with self.assertRaises(github.ApiError) as caught:
+            github.request(
+                "POST", "https://api.github.com/x", headers={},
+                transport=transport, sleep=sleeps.append, retry=False,
+            )
+        self.assertEqual(caught.exception.status, 500)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_non_idempotent_network_error_is_not_retried(self) -> None:
+        transport = FakeTransport([OSError("reset")])
+        sleeps: list[float] = []
+        with self.assertRaises(github.ApiError) as caught:
+            github.request(
+                "POST", "https://api.github.com/x", headers={},
+                transport=transport, sleep=sleeps.append, retry=False,
+            )
+        self.assertIsNone(caught.exception.status)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(sleeps, [])
 
     def test_no_retry_on_401_404(self) -> None:
         for status in (401, 404):

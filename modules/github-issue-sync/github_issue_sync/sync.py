@@ -141,11 +141,13 @@ def sync_issue(
                 config.token,
                 title,
                 render.issue_body(event, synced_at=synced_at),
+                marker=marker,
                 transport=transport,
                 sleep=sleep,
             )
+            action = "recovered" if issue.get("recovered") else "created"
             _emit(
-                f"[github-issue-sync] created issue #{issue.get('number')}",
+                f"[github-issue-sync] {action} issue #{issue.get('number')}",
                 token=config.token,
             )
             return True

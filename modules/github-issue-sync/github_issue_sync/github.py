@@ -88,8 +88,15 @@ def request(
     transport: Transport | None = None,
     sleep: Callable[[float], None] = time.sleep,
     attempts: int = MAX_ATTEMPTS,
+    retry: bool = True,
 ) -> Any:
-    """HTTP-запрос с retry на 429/403 (secondary rate limit)/5xx/сеть; JSON или ApiError."""
+    """HTTP-запрос с retry на 429/403 (secondary rate limit)/5xx/сеть; JSON или ApiError.
+
+    ``retry=False`` для неидемпотентных вызовов (POST): слепой повтор после
+    сетевой ошибки/5xx мог бы применить запрос дважды. Такие вызовы делают
+    ровно одну попытку, решение о повторе принимает вызывающий код после
+    проверки фактического состояния (см. ``create_issue``).
+    """
     send = transport or default_transport
     attempts = max(1, attempts)
     last_status: int | None = None
@@ -100,7 +107,7 @@ def request(
             # URLError/timeout/connection errors: текст исключения может
             # содержать URL с токеном, поэтому наружу только класс.
             last_status = None
-            if attempt < attempts:
+            if retry and attempt < attempts:
                 sleep(RETRY_BACKOFF_SECONDS * attempt)
                 continue
             raise ApiError(None, f"network error ({exc.__class__.__name__})") from None
@@ -113,18 +120,18 @@ def request(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 raise ApiError(status, "malformed response body") from None
         last_status = status
-        if status == 429 and attempt < attempts:
+        if status == 429 and retry and attempt < attempts:
             wait = _retry_after(response.headers, RETRY_BACKOFF_SECONDS)
             sleep(RETRY_BACKOFF_SECONDS if wait is None else wait)
             continue
-        if status == 403 and attempt < attempts:
+        if status == 403 and retry and attempt < attempts:
             # Secondary rate limit: GitHub отвечает 403 с Retry-After.
             # Без заголовка 403 считается терминальным (права/доступ).
             wait = _retry_after(response.headers)
             if wait is not None:
                 sleep(wait)
                 continue
-        if 500 <= status < 600 and attempt < attempts:
+        if 500 <= status < 600 and retry and attempt < attempts:
             sleep(RETRY_BACKOFF_SECONDS * attempt)
             continue
         raise ApiError(status, "API error")
@@ -194,7 +201,8 @@ def find_issue(items: list[dict[str, Any]], marker: str) -> tuple[int, str] | No
 
 
 def _issue_payload(method: str, url: str, token: str, payload: dict[str, Any],
-                   transport: Transport | None, sleep: Callable[[float], None]) -> dict[str, Any]:
+                   transport: Transport | None, sleep: Callable[[float], None],
+                   *, retry: bool = True) -> dict[str, Any]:
     result = request(
         method,
         url,
@@ -202,10 +210,20 @@ def _issue_payload(method: str, url: str, token: str, payload: dict[str, Any],
         body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         transport=transport,
         sleep=sleep,
+        retry=retry,
     )
     if not isinstance(result, dict):
         raise ApiError(None, "malformed issue response")
     return result
+
+
+def _maybe_not_applied(error: ApiError) -> bool:
+    """True для сбоя, после которого POST мог не примениться: сеть или 5xx.
+
+    401/403/404/429 и прочие 4xx GitHub отдаёт до создания issue, повторный
+    поиск для них не нужен.
+    """
+    return error.status is None or 500 <= int(error.status) < 600
 
 
 def create_issue(
@@ -214,12 +232,42 @@ def create_issue(
     title: str,
     body: str,
     *,
+    marker: str | None = None,
     transport: Transport | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    return _issue_payload(
-        "POST", issues_url(repo), token, {"title": title, "body": body}, transport, sleep
-    )
+    """POST issue без слепого retry; после сбоя - поиск по маркеру (GET).
+
+    POST не идемпотентен: если issue уже создан, а ответ потерян, повтор дал бы
+    дубликат с тем же маркером. Поэтому POST делается ровно один раз; при
+    сетевой ошибке/5xx и известном маркере выполняется GET-поиск: нашли - его
+    и возвращаем (``recovered: True``), не нашли - fail-closed с исходной
+    ошибкой (следующая доставка события начнёт с GET-дедупа).
+    """
+    try:
+        return _issue_payload(
+            "POST",
+            issues_url(repo),
+            token,
+            {"title": title, "body": body},
+            transport,
+            sleep,
+            retry=False,
+        )
+    except ApiError as exc:
+        if marker is None or not _maybe_not_applied(exc):
+            raise
+        try:
+            items = list_issues(
+                repo, token, transport=transport, sleep=sleep
+            )
+        except ApiError:
+            raise exc from None
+        found = find_issue(items, marker)
+        if found is None:
+            raise exc from None
+        number, old_body = found
+        return {"number": number, "body": old_body, "recovered": True}
 
 
 def update_issue(
