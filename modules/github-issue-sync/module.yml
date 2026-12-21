@@ -1,7 +1,9 @@
 # Модуль github-issue-sync (connector): событие шины -> issue в целевом
 # GitHub-репозитории. Дедуп по маркеру в теле issue, идемпотентное обновление
 # managed-блока, dry-run по умолчанию (MODE=live только явно).
-# В modules.json запись по умолчанию disabled: сначала dry-run, потом live.
+# Включён: enabled: true и здесь, и в modules.json (effective = AND; флаги трио
+# зафиксированы в tests/test_registry.py). Выключать только в обоих файлах
+# сразу. Dry-run по умолчанию относится к FAH_ISSUE_SYNC_MODE, а не к enabled.
 name: github-issue-sync
 kind: connector
 entrypoint: github_issue_sync/sync.py
