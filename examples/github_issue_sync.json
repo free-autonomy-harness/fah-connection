@@ -1,0 +1,9 @@
+{
+  "type": "export_completed",
+  "title": "export completed: fah-docs",
+  "detail": "18 documents exported to /tmp/fah/export",
+  "url": "https://example.com/runs/104",
+  "source": "export",
+  "id": "example-issue-sync-export-104",
+  "run_id": "104"
+}

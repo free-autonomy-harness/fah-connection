@@ -1,0 +1,21 @@
+# Пример-манифест telegram-digest для офлайн-прогона из examples/README.md.
+# Копия modules/telegram-digest/module.yml с enabled: true: боевой манифест
+# намеренно выключен, а effective_enabled = registry.enabled AND module.enabled,
+# поэтому одной записи в реестре недостаточно. Коннектора telegram в этом
+# реестре нет - событие не уходит во внешнюю сеть.
+name: telegram-digest
+kind: connector
+entrypoint: run.py
+enabled: true
+subscribe:
+  - daily_digest
+  - agent_failed
+  - publish_dispatched
+  - export_completed
+publish: []
+required_secrets:
+  - TELEGRAM_BOT_TOKEN
+  - TELEGRAM_CHAT_ID
+healthcheck:
+  type: command
+  argv: [python3, run.py, --healthcheck]

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "modules": [
+    {
+      "name": "telegram-digest",
+      "repo": "free-autonomy-harness/fah-connection",
+      "manifest": "module.yml",
+      "enabled": true
+    }
+  ]
+}

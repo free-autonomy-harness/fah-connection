@@ -1,0 +1,9 @@
+{
+  "type": "publish_dispatched",
+  "title": "publish dispatched: fah-docs",
+  "detail": "repository_dispatch harness-event sent to fah-docs",
+  "url": "https://example.com/runs/101",
+  "source": "harness",
+  "id": "example-webhook-publish-101",
+  "run_id": "101"
+}
