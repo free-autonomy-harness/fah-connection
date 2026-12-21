@@ -1,0 +1,9 @@
+{
+  "type": "agent_failed",
+  "title": "agent failed: verify red",
+  "detail": "fah-connection#13 verify failed after 2 attempts",
+  "url": "https://example.com/runs/102",
+  "source": "verify",
+  "id": "example-telegram-agent-failed-102",
+  "run_id": "102"
+}
