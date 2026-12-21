@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -120,13 +122,35 @@ def _load_yaml_strict(text: str) -> Any:
 
 
 def _read_text(path: Path, limit: int) -> str:
+    """Прочитать module.yml, не доверяя его размеру и типу.
+
+    Лимит и проверка «обычный файл» выполняются ДО выделения памяти: иначе
+    adversarial module.yml (гигабайты, рост во время чтения, FIFO или
+    устройство вроде /dev/zero) съедает память или вешает валидатор.
+    O_NONBLOCK нужен, чтобы открытие FIFO не блокировалось навсегда.
+    """
     try:
-        raw = path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
         raise ManifestError(f"{path}: не читается: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ManifestError(
+                f"{path}: не обычный файл (fail-closed): module.yml должен быть "
+                "регулярным файлом, не FIFO/устройством/каталогом"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(limit + 1)
+    except OSError as exc:
+        raise ManifestError(f"{path}: не читается: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > limit:
         raise ManifestError(
-            f"{path}: файл слишком большой ({len(raw)} > {limit} байт, fail-closed)"
+            f"{path}: файл слишком большой (> {limit} байт, fail-closed)"
         )
     try:
         return raw.decode("utf-8")

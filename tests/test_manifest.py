@@ -1,9 +1,14 @@
 """Строгий контракт module.yml (как scripts/module_manifest.py ядра)."""
 from __future__ import annotations
 
+import errno
+import os
 import tempfile
+import threading
+import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -191,6 +196,79 @@ class ManifestStrictnessTest(unittest.TestCase):
                 "argv": ["python3", "run.py", "--healthcheck"],
             },
         ))
+
+    def test_huge_manifest_is_rejected_without_buffering_it(self) -> None:
+        # 256 КБ лимит должен действовать ДО чтения: sparse-файл 64 МБ не
+        # должен оказаться в памяти целиком (иначе adversarial module.yml
+        # на гигабайты убивает процесс по OOM вместо ManifestError).
+        big = self.root / "huge.yml"
+        with big.open("wb") as handle:
+            handle.truncate(64 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ManifestError) as caught:
+                load_manifest(big)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIn("слишком большой", str(caught.exception))
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_manifest_is_rejected_without_blocking(self) -> None:
+        # read_bytes() на FIFO висит навсегда; валидатор обязан отказать.
+        fifo = self.root / "module.yml"
+        os.mkfifo(fifo)
+        outcome: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                load_manifest(fifo)
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcome.append(exc)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "load_manifest blocked on a FIFO")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], ManifestError)
+
+    def test_directory_manifest_is_rejected_as_non_regular(self) -> None:
+        # S_ISREG-гейт: каталог не должен читаться как файл (сырой OSError).
+        directory = self.root / "module.yml"
+        directory.mkdir()
+        with self.assertRaises(ManifestError) as caught:
+            load_manifest(directory)
+        self.assertIn("не обычный файл", str(caught.exception))
+
+    @unittest.skipUnless(os.path.exists("/dev/zero"), "/dev/zero is POSIX-only")
+    def test_device_manifest_is_rejected_as_non_regular(self) -> None:
+        # /dev/zero бесконечен: без S_ISREG он выглядел бы просто «большим файлом».
+        with self.assertRaises(ManifestError) as caught:
+            load_manifest("/dev/zero")
+        self.assertIn("не обычный файл", str(caught.exception))
+
+    def test_read_error_is_wrapped_in_manifest_error(self) -> None:
+        class EioHandle:
+            def __init__(self, fd: int, mode: str) -> None:
+                self._fd = fd
+
+            def __enter__(self) -> "EioHandle":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                os.close(self._fd)
+
+            def read(self, size: int) -> bytes:
+                raise OSError(errno.EIO, "input/output error")
+
+        path = self.root / "module.yml"
+        path.write_text("name: sample\n", encoding="utf-8")
+        with mock.patch("fah_connection.manifest.os.fdopen", EioHandle):
+            with self.assertRaises(ManifestError) as caught:
+                load_manifest(path)
+        self.assertIn("не читается", str(caught.exception))
 
 
 if __name__ == "__main__":
