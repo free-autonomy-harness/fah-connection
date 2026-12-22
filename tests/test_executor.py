@@ -431,6 +431,29 @@ class CheckHealthTests(unittest.TestCase):
             int(pid_file.read_text(encoding="utf-8")), "healthcheck child survived"
         )
 
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-tree check needs POSIX /proc",
+    )
+    def test_check_health_command_success_kills_background_child(self) -> None:
+        # Успешная проба тоже чистит группу: команда спавнит фонового ребёнка,
+        # пишет его pid и выходит 0. Иначе healthcheck оставлял бы демонов.
+        script = (
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "open('bg_child_pid.txt', 'w').write(str(child.pid))\n"
+        )
+        module = _make_module(
+            healthcheck={"type": "command", "argv": [sys.executable, "-c", script]}
+        )
+        self.assertTrue(executor.check_health(module, self.module_dir))
+        pid_file = self.module_dir / "bg_child_pid.txt"
+        self.assertTrue(pid_file.exists(), "healthcheck did not write the background child pid")
+        _assert_pid_dead(
+            int(pid_file.read_text(encoding="utf-8")),
+            "background child survived a successful healthcheck",
+        )
+
     def test_check_health_keyboard_interrupt_kills_process_group_and_reraises(self) -> None:
         module = _make_module(
             healthcheck={"type": "argv", "argv": [sys.executable, "-c", "pass"]}

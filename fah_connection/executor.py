@@ -81,14 +81,17 @@ def redact(text: str, secret_values: Iterable[str]) -> str:
 
 
 def _spawn_kwargs() -> dict[str, Any]:
-    """Модульный процесс — лидер своей сессии, чтобы таймаут убивал всё дерево."""
+    """Модульный процесс — лидер своей сессии, чтобы таймаут убивал его группу."""
     if os.name == "posix":
         return {"start_new_session": True}
     return {}  # pragma: no cover - шина работает на POSIX
 
 
 def _kill_process_group(process: subprocess.Popen[str], pgid: int | None) -> None:
-    """SIGKILL группе процессов модуля: дети entrypoint не переживают таймаут.
+    """SIGKILL группе процессов модуля: оставшиеся в ней дети не переживут.
+
+    Убивается именно группа, а не дерево: потомок, создавший свою сессию или
+    группу (``setsid``/``setpgid``), из неё выходит и остаётся жить.
 
     ``pgid`` снимается сразу после спавна (``start_new_session=True`` делает pid
     лидера группой). К моменту таймаута лидер может быть уже reap'нут
@@ -218,9 +221,10 @@ def _run_healthcheck_command(
 ) -> bool:
     """Выполнить command-healthcheck отдельной группой процессов.
 
-    Как и entrypoint, команда становится лидером своей сессии (POSIX), поэтому
-    по таймауту убивается вся группа, а не только прямой процесс: healthcheck
-    модуля не должен оставлять сирот. Вывод не используется и не логируется.
+    Как и entrypoint, команда становится лидером своей сессии (POSIX). Группа
+    убивается после завершения при любом исходе, включая успех: команда могла
+    запустить фонового ребёнка и выйти 0, а healthcheck-проба не должна
+    оставлять демонов. Вывод не используется и не логируется.
     """
     try:
         process = subprocess.Popen(
@@ -238,12 +242,12 @@ def _run_healthcheck_command(
     try:
         process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_process_group(process, pgid)
         return False
-    except BaseException:
-        # Ctrl-C/SystemExit: сначала убираем дерево healthcheck, потом пробрасываем.
+    finally:
+        # Чистим группу при всех исходах: по таймауту, по Ctrl-C/SystemExit
+        # (сначала убираем группу, потом пробрасываем) и после успеха, когда
+        # команда могла оставить фоновых детей.
         _kill_process_group(process, pgid)
-        raise
     return process.returncode == 0
 
 
