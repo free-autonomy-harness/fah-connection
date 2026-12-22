@@ -145,7 +145,13 @@ def run_entrypoint(
     timeout: float | None = None,
     parent_env: Mapping[str, str] | None = None,
 ) -> RunResult:
-    """Запустить entrypoint-файл в изолированном процессе, событие — в stdin."""
+    """Запустить entrypoint-файл в изолированном процессе, событие — в stdin.
+
+    stdout/stderr читаются до EOF: если entrypoint вышел 0, но оставил
+    ребёнка с унаследованным pipe, ``communicate()`` ждёт до таймаута, статус
+    будет ``timeout`` (не ``delivered``), а группа процессов убита. Пока
+    потомок может писать в вывод, доставку нельзя считать завершённой.
+    """
     if timeout is None:
         timeout = DISPATCH_TIMEOUT_SECONDS
     directory = Path(module_dir).resolve()
@@ -221,10 +227,11 @@ def _run_healthcheck_command(
 ) -> bool:
     """Выполнить command-healthcheck отдельной группой процессов.
 
-    Как и entrypoint, команда становится лидером своей сессии (POSIX). Группа
-    убивается после завершения при любом исходе, включая успех: команда могла
-    запустить фонового ребёнка и выйти 0, а healthcheck-проба не должна
-    оставлять демонов. Вывод не используется и не логируется.
+    Как и entrypoint, команда становится лидером своей сессии (POSIX).
+    Группа убивается в ``finally`` при любом исходе: по таймауту (проба
+    вернёт False), по Ctrl-C/SystemExit (группа убирается, исключение
+    пробрасывается) и после успеха, когда команда могла оставить фоновых
+    детей. Вывод не используется и не логируется.
     """
     try:
         process = subprocess.Popen(
