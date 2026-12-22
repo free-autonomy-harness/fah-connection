@@ -30,6 +30,29 @@ def _make_module(
     )
 
 
+def _assert_pid_dead(pid: int, message: str) -> None:
+    """Дождаться смерти pid (зомби считается мёртвым) или провалить тест."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        # Зомби уже мёртв: ждём только прекращения исполнения.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2]
+        except OSError:
+            return
+        if state == "Z":
+            return
+        time.sleep(0.02)
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        return
+    raise AssertionError(message)
+
+
 class EnvTests(unittest.TestCase):
     def test_base_env_filters_parent_and_sets_python_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -118,28 +141,6 @@ class RunEntrypointTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         return path
-
-    def _assert_pid_dead(self, pid: int, message: str) -> None:
-        """Дождаться смерти pid (зомби считается мёртвым) или провалить тест."""
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            # Зомби уже мёртв: ждём только прекращения исполнения.
-            try:
-                state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()[2]
-            except OSError:
-                return
-            if state == "Z":
-                return
-            time.sleep(0.02)
-        try:
-            os.kill(pid, 9)
-        except ProcessLookupError:
-            return
-        self.fail(message)
 
     def test_run_entrypoint_delivered_and_passes_json_stdin_and_filtered_env(self) -> None:
         self._write_script(
@@ -246,7 +247,7 @@ class RunEntrypointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         pid_file = self.module_dir / "child_pid.txt"
         self.assertTrue(pid_file.exists(), "entrypoint did not write the child pid")
-        self._assert_pid_dead(int(pid_file.read_text(encoding="utf-8")), "child survived")
+        _assert_pid_dead(int(pid_file.read_text(encoding="utf-8")), "child survived")
 
     @unittest.skipUnless(
         os.name == "posix" and Path("/proc/self/stat").exists(),
@@ -284,7 +285,7 @@ class RunEntrypointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         pid_file = self.module_dir / "child_pid.txt"
         self.assertTrue(pid_file.exists(), "entrypoint did not write the grandchild pid")
-        self._assert_pid_dead(
+        _assert_pid_dead(
             int(pid_file.read_text(encoding="utf-8")), "grandchild survived the timeout kill"
         )
 
@@ -393,19 +394,56 @@ class CheckHealthTests(unittest.TestCase):
     def test_check_health_command_empty_returns_false(self) -> None:
         for cmd in ("", "   \t  "):
             module = _make_module(healthcheck={"type": "command", "command": cmd})
-            with mock.patch("fah_connection.executor.subprocess.run") as mock_run:
+            with mock.patch("fah_connection.executor.subprocess.Popen") as mock_popen:
                 self.assertFalse(executor.check_health(module, self.module_dir))
-                mock_run.assert_not_called()
+                mock_popen.assert_not_called()
 
     def test_check_health_command_passes_shell_metacharacters_literally_without_shell(self) -> None:
         marker = self.module_dir / "pwned.txt"
         cmd = f"{sys.executable} -c 'import sys; assert sys.argv[1:] == [\";\", \"|\", \">\", \"{marker}\"]' ; | > {marker}"
         module = _make_module(healthcheck={"type": "command", "command": cmd})
 
-        with mock.patch("fah_connection.executor.subprocess.run", wraps=subprocess.run) as spy_run:
+        with mock.patch(
+            "fah_connection.executor.subprocess.Popen", wraps=subprocess.Popen
+        ) as spy_popen:
             self.assertTrue(executor.check_health(module, self.module_dir))
-            self.assertNotIn("shell", spy_run.call_args.kwargs)
+            self.assertNotIn("shell", spy_popen.call_args.kwargs)
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/self/stat").exists(),
+        "process-tree check needs POSIX /proc",
+    )
+    def test_check_health_command_timeout_kills_the_whole_process_group(self) -> None:
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "open('health_child_pid.txt', 'w').write(str(child.pid))\n"
+            "time.sleep(30)\n"
+        )
+        module = _make_module(
+            healthcheck={"type": "command", "argv": [sys.executable, "-c", script]}
+        )
+        self.assertFalse(executor.check_health(module, self.module_dir, timeout=1.0))
+        pid_file = self.module_dir / "health_child_pid.txt"
+        self.assertTrue(pid_file.exists(), "healthcheck did not write the child pid")
+        _assert_pid_dead(
+            int(pid_file.read_text(encoding="utf-8")), "healthcheck child survived"
+        )
+
+    def test_check_health_keyboard_interrupt_kills_process_group_and_reraises(self) -> None:
+        module = _make_module(
+            healthcheck={"type": "argv", "argv": [sys.executable, "-c", "pass"]}
+        )
+        real_kill = executor._kill_process_group
+        with mock.patch.object(
+            subprocess.Popen, "communicate", side_effect=KeyboardInterrupt
+        ), mock.patch(
+            "fah_connection.executor._kill_process_group", wraps=real_kill
+        ) as mock_kill:
+            with self.assertRaises(KeyboardInterrupt):
+                executor.check_health(module, self.module_dir)
+        mock_kill.assert_called_once()
 
     def test_check_health_argv_runs_with_base_env_without_secrets(self) -> None:
         module = _make_module(

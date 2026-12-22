@@ -20,7 +20,7 @@ import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,7 +81,7 @@ def redact(text: str, secret_values: Iterable[str]) -> str:
 
 
 def _spawn_kwargs() -> dict[str, Any]:
-    """Entrypoint — лидер своей сессии, чтобы таймаут убивал всё его дерево."""
+    """Модульный процесс — лидер своей сессии, чтобы таймаут убивал всё дерево."""
     if os.name == "posix":
         return {"start_new_session": True}
     return {}  # pragma: no cover - шина работает на POSIX
@@ -209,6 +209,44 @@ def _tcp_healthy(target: Mapping[str, Any]) -> bool:
         return True
 
 
+def _run_healthcheck_command(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout: float,
+) -> bool:
+    """Выполнить command-healthcheck отдельной группой процессов.
+
+    Как и entrypoint, команда становится лидером своей сессии (POSIX), поэтому
+    по таймауту убивается вся группа, а не только прямой процесс: healthcheck
+    модуля не должен оставлять сирот. Вывод не используется и не логируется.
+    """
+    try:
+        process = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **_spawn_kwargs(),
+        )
+    except (OSError, ValueError):
+        return False
+    pgid = process.pid if os.name == "posix" else None
+    try:
+        process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(process, pgid)
+        return False
+    except BaseException:
+        # Ctrl-C/SystemExit: сначала убираем дерево healthcheck, потом пробрасываем.
+        _kill_process_group(process, pgid)
+        raise
+    return process.returncode == 0
+
+
 def check_health(
     module: Any,
     module_dir: str | Path,
@@ -232,32 +270,11 @@ def check_health(
             # Shell не используется: строка разбирается в argv, поэтому
             # метасимволы (`;`, `|`, `>`, ...) становятся литеральными аргументами.
             argv = shlex.split(str(target["command"]))
-            if not argv:
-                return False
-            completed = subprocess.run(
-                argv,
-                cwd=directory,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
         else:
-            completed = subprocess.run(
-                [str(item) for item in target["argv"]],
-                cwd=directory,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
-        return completed.returncode == 0
+            argv = [str(item) for item in target["argv"]]
+        if not argv:
+            return False
+        return _run_healthcheck_command(argv, cwd=directory, env=env, timeout=timeout)
     except (Exception, SystemExit):
         # Текст исключения не логируем: healthcheck не имеет доступа к секретам,
         # но URL/ошибка сети тоже не должны попадать в вывод шины.
