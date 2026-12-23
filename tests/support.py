@@ -2,12 +2,81 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Any, Iterable
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_git(*args: str, cwd: Path) -> str:
+    """git без сети и без глобального конфига; identity задаётся явно."""
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=fah-test",
+            "-c",
+            "user.email=fah-test@example.com",
+            *args,
+        ],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+class GitModuleFixture:
+    """Локальный git-репозиторий leaf-модуля для офлайн-тестов loader.
+
+    Публикуется как bare-репозиторий ``<base>/<owner>/<name>.git``; URL для
+    загрузчика собирается из ``remote_base = base.as_uri()`` (file://), поэтому
+    тесты не ходят в сеть.
+    """
+
+    def __init__(self, base: Path, repo: str = "test/sample", work_name: str = "work") -> None:
+        self.base = base
+        self.repo = repo
+        self.work = base / work_name
+        self.work.mkdir(parents=True)
+        run_git("init", "--quiet", cwd=self.work)
+
+    def commit(self, files: dict[str, str], message: str = "commit") -> str:
+        for rel, content in files.items():
+            target = self.work / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        run_git("add", "-A", cwd=self.work)
+        run_git("commit", "--quiet", "-m", message, cwd=self.work)
+        return run_git("rev-parse", "HEAD", cwd=self.work)
+
+    def commit_symlink(self, link: str, target: str, message: str = "symlink") -> str:
+        path = self.work / link
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        os.symlink(target, path)
+        run_git("add", "-A", cwd=self.work)
+        run_git("commit", "--quiet", "-m", message, cwd=self.work)
+        return run_git("rev-parse", "HEAD", cwd=self.work)
+
+    def publish(self) -> str:
+        bare = self.base / f"{self.repo}.git"
+        if bare.exists():
+            run_git("push", "--quiet", "--force", str(bare), "HEAD:refs/heads/main", cwd=self.work)
+        else:
+            bare.parent.mkdir(parents=True, exist_ok=True)
+            run_git("clone", "--bare", "--quiet", str(self.work), str(bare), cwd=self.base)
+        return self.repo
+
+    @property
+    def remote_base(self) -> str:
+        return self.base.as_uri()
 
 RECORD_SCRIPT = """\
 import json

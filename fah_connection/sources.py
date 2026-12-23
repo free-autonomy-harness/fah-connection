@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Загрузка внешних leaf-модулей по пину ``repo`` + ``sha`` (P8.1-followup).
+
+Запись реестра с полем ``sha`` означает внешний модуль: исполняемого кода в
+дереве шины нет, источник забирается из репозитория строго в указанный commit
+SHA. Плавающие ссылки запрещены контрактом: только полный 40-hex SHA коммита
+(не ветка, не тег, не ``latest`` и не сокращённый SHA).
+
+Безопасность (fail-closed):
+
+- кэш живёт ВНЕ дерева ``fah-connection`` (``FAH_MODULE_CACHE`` или
+  ``$XDG_CACHE_HOME/fah-connection/modules``); кэш внутри дерева шины
+  отвергается;
+- после checkout ``HEAD`` детерминированно сверяется с пином; переиспользуется
+  только кэш с тем же ``HEAD`` и без правок отслеживаемых файлов;
+- токен приватного репозитория берётся только из env загрузчика
+  (``FAH_MODULE_FETCH_TOKEN``) и передаётся git через env-конфигурацию: он не
+  попадает ни в argv, ни в логи, ни в окружение модуля (executor передаёт
+  модулю только базовые переменные и его ``required_secrets``);
+- тексты ошибок не содержат URL, stderr git или значения токена.
+"""
+from __future__ import annotations
+
+import base64
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Mapping
+
+__all__ = [
+    "CACHE_ENV",
+    "DEFAULT_REMOTE_BASE",
+    "ModuleSourceError",
+    "ModuleSourceLoader",
+    "TOKEN_ENV",
+    "default_cache_dir",
+    "normalize_pin",
+]
+
+CONNECTION_ROOT = Path(__file__).resolve().parents[1]
+
+PIN_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+
+CACHE_ENV = "FAH_MODULE_CACHE"
+TOKEN_ENV = "FAH_MODULE_FETCH_TOKEN"
+DEFAULT_REMOTE_BASE = "https://github.com"
+GIT_TIMEOUT_SECONDS = 120.0
+
+# Минимум окружения для git: без HOME и без чужих токенов; git-конфиг
+# пользователя и системы не читается (GIT_CONFIG_GLOBAL/SYSTEM в _git_env).
+_GIT_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR")
+
+
+class ModuleSourceError(RuntimeError):
+    """Внешний модуль не удалось получить или проверить (fail-closed).
+
+    ``reason`` — короткий безопасный код для отчёта/тестов; текст никогда не
+    содержит URL, stderr git или токен.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        message = reason if not detail else f"{reason}: {detail}"
+        super().__init__(message)
+
+
+def normalize_pin(value: object) -> str:
+    """Пин источника: только полный 40-hex commit SHA, в нижнем регистре."""
+    if not isinstance(value, str) or not PIN_RE.fullmatch(value):
+        raise ModuleSourceError(
+            "pin-invalid",
+            "sha must be a full 40-hex commit SHA (branches, tags and short SHAs are forbidden)",
+        )
+    return value.lower()
+
+
+def _checked_repo(repo: object) -> str:
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or ".." in repo:
+        raise ModuleSourceError("repo-invalid", "repo must look like owner/repo")
+    return repo
+
+
+def default_cache_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Каталог кэша загрузчика: ``FAH_MODULE_CACHE`` или XDG cache."""
+    source = os.environ if env is None else env
+    override = source.get(CACHE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    base = source.get("XDG_CACHE_HOME", "").strip()
+    root = Path(base).expanduser() if base else Path.home() / ".cache"
+    return root / "fah-connection" / "modules"
+
+
+@dataclass(frozen=True)
+class ModuleSource:
+    """Материализованный внешний модуль: репозиторий на пине и его каталог."""
+
+    repo: str
+    sha: str
+    directory: Path
+
+
+class ModuleSourceLoader:
+    """Fetch внешнего репозитория строго в pinned SHA во внешний кэш.
+
+    ``remote_base`` существует для офлайн-тестов на локальных git-репозиториях
+    (``file://``); в рантайме по умолчанию только ``https://github.com``.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_dir: str | os.PathLike[str] | None = None,
+        remote_base: str = DEFAULT_REMOTE_BASE,
+        env: Mapping[str, str] | None = None,
+        git: str = "git",
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.env = dict(os.environ if env is None else env)
+        self.cache_dir = (
+            Path(cache_dir) if cache_dir is not None else default_cache_dir(self.env)
+        )
+        base = str(remote_base).rstrip("/")
+        if not base:
+            raise ModuleSourceError("remote-invalid", "remote base must not be empty")
+        self.remote_base = base
+        self.git = git
+        self.timeout = timeout
+
+    # --- пути и блокировки --------------------------------------------------
+
+    def _cache_root(self) -> Path:
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ModuleSourceError("cache-invalid", "cannot create cache directory") from exc
+        root = self.cache_dir.resolve()
+        if root == CONNECTION_ROOT or CONNECTION_ROOT in root.parents:
+            raise ModuleSourceError(
+                "cache-invalid", "cache must live outside the fah-connection tree"
+            )
+        return root
+
+    @staticmethod
+    def _cache_key(repo: str, sha: str) -> str:
+        return f"{repo.replace('/', '@')}-{sha}"
+
+    @contextmanager
+    def _locked(self, root: Path, key: str) -> Iterator[int]:
+        """Эксклюзивная блокировка на ключ кэша (O_NOFOLLOW: symlink запрещён)."""
+
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(root / f"{key}.lock", flags, 0o600)
+        except OSError as exc:
+            raise ModuleSourceError("cache-invalid", "cache lock is not usable") from exc
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise ModuleSourceError("cache-invalid", "cache lock is not usable") from exc
+            yield fd
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    # --- git ---------------------------------------------------------------
+
+    def _git_env(self) -> dict[str, str]:
+        env = {key: self.env[key] for key in _GIT_ENV_KEYS if self.env.get(key)}
+        env.setdefault("PATH", os.defpath)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        token = self.env.get(TOKEN_ENV, "").strip()
+        if token:
+            # Только env-based config: http.extraHeader не попадает в argv и в
+            # логи. Само значение живёт в окружении git-процесса, не модуля.
+            header = "Authorization: Basic " + base64.b64encode(
+                f"x-access-token:{token}".encode("utf-8")
+            ).decode("ascii")
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+            env["GIT_CONFIG_VALUE_0"] = header
+        return env
+
+    def _git(self, directory: Path, args: list[str]) -> str:
+        """Запустить git без shell; stdout возвращается, stderr не читается в текст."""
+
+        command = [self.git, "-C", str(directory), *args]
+        try:
+            process = subprocess.Popen(
+                command,
+                env=self._git_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+        except (OSError, ValueError) as exc:
+            raise ModuleSourceError("git-unavailable", "cannot start git") from exc
+        try:
+            stdout, _ = process.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            self._kill(process)
+            raise ModuleSourceError("git-timeout", "git operation timed out") from None
+        finally:
+            if process.poll() is None:  # pragma: no cover - communicate уже ждёт
+                self._kill(process)
+        if process.returncode != 0:
+            # stderr (может содержать URL) не включается в ошибку.
+            raise ModuleSourceError("git-failed", f"git exited {process.returncode}")
+        return stdout or ""
+
+    @staticmethod
+    def _kill(process: "subprocess.Popen[str]") -> None:
+        killed = False
+        if os.name == "posix" and process.pid != os.getpgrp():
+            # start_new_session=True делает pid лидером своей группы; проверка
+            # «не своя группа» страхует от убийства процесса шины.
+            try:
+                os.killpg(process.pid, 9)
+                killed = True
+            except OSError:
+                pass
+        if not killed:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover
+            pass
+
+    def _head(self, directory: Path) -> str | None:
+        try:
+            return self._git(directory, ["rev-parse", "HEAD"]).strip().lower()
+        except ModuleSourceError:
+            return None
+
+    def _worktree_clean(self, directory: Path) -> bool:
+        try:
+            self._git(directory, ["diff-index", "--quiet", "HEAD", "--"])
+        except ModuleSourceError:
+            return False
+        return True
+
+    # --- материализация ----------------------------------------------------
+
+    def materialize(self, repo: str, sha: str) -> ModuleSource:
+        """Вернуть кэш-каталог репозитория, проверенный на ``HEAD == sha``."""
+        repo = _checked_repo(repo)
+        pin = normalize_pin(sha)
+        root = self._cache_root()
+        key = self._cache_key(repo, pin)
+        final = root / key
+        if final.parent != root:
+            raise ModuleSourceError("cache-invalid", "cache path escapes the cache root")
+        with self._locked(root, key):
+            if final.is_symlink():
+                raise ModuleSourceError("cache-invalid", "cache entry must not be a symlink")
+            if final.exists() or final.is_dir():
+                if not final.is_dir():
+                    raise ModuleSourceError(
+                        "cache-invalid", "cache entry is not a directory"
+                    )
+                if self._head(final) == pin and self._worktree_clean(final):
+                    return ModuleSource(repo, pin, final)
+                shutil.rmtree(final)
+            self._fetch(repo, pin, root, final)
+            return ModuleSource(repo, pin, final)
+
+    def _fetch(self, repo: str, pin: str, root: Path, final: Path) -> None:
+        url = f"{self.remote_base}/{repo}.git"
+        tmp = Path(tempfile.mkdtemp(prefix=".fetch-", dir=root))
+        try:
+            self._git(tmp, ["init", "--quiet"])
+            self._git(tmp, ["remote", "add", "origin", url])
+            self._git(tmp, ["fetch", "--quiet", "--no-tags", "origin", pin])
+            self._git(tmp, ["checkout", "--quiet", "--detach", "FETCH_HEAD"])
+            head = self._head(tmp)
+            if head != pin:
+                raise ModuleSourceError(
+                    "pin-mismatch", "checked out HEAD does not match the pinned SHA"
+                )
+            os.replace(tmp, final)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)

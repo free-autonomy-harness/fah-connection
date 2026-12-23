@@ -13,8 +13,12 @@ from unittest import mock
 
 import yaml
 
+from fah_connection.bus import EventBus
 from fah_connection.errors import RegistryValidationError
+from fah_connection.event_store import EventStore
 from fah_connection.modules import ModuleRegistry, validate_registry
+from fah_connection.sources import ModuleSourceLoader
+from support import RECORD_SCRIPT, GitModuleFixture, write_module
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -249,6 +253,196 @@ class RegistryStrictnessTest(unittest.TestCase):
             with self.assertRaises(RegistryValidationError) as caught:
                 ModuleRegistry.load(path)
         self.assertIn("cannot read registry", str(caught.exception))
+
+
+class ExternalModuleRegistryTest(unittest.TestCase):
+    """Записи с пином ``sha``: fetched-дерево, изоляция ошибок, без fallback."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tempdir.name)
+        self.registry_dir = self.base / "bus"
+        self.registry_dir.mkdir()
+        self.fixture = GitModuleFixture(self.base / "remote")
+        self.sha = self.fixture.commit(
+            {
+                "module.yml": yaml.safe_dump(MANIFEST, sort_keys=False),
+                "run.py": RECORD_SCRIPT,
+            },
+            "module",
+        )
+        self.fixture.publish()
+        self.cache = self.base / "cache"
+        self.loader = self.loader_for(self.fixture.remote_base)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def loader_for(self, remote_base: str) -> ModuleSourceLoader:
+        return ModuleSourceLoader(
+            cache_dir=self.cache,
+            remote_base=remote_base,
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+        )
+
+    def external_entry(self, **changes: object) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "name": "sample",
+            "repo": "test/sample",
+            "manifest": "module.yml",
+            "sha": self.sha,
+        }
+        entry.update(changes)
+        return entry
+
+    def document(self, *entries: dict[str, object]) -> dict[str, object]:
+        return {"version": 1, "modules": list(entries) or [self.external_entry()]}
+
+    def load(self, document: object, loader: ModuleSourceLoader | None = None) -> ModuleRegistry:
+        return ModuleRegistry.from_dict(  # type: ignore[arg-type]
+            document,  # type: ignore[arg-type]
+            registry_dir=self.registry_dir,
+            loader=loader or self.loader,
+        )
+
+    def test_external_entry_loads_manifest_from_fetched_tree(self) -> None:
+        registry = self.load(self.document())
+        self.assertEqual(registry.failures, ())
+        entry = registry.entries[0]
+        self.assertTrue(entry.external)
+        self.assertEqual(entry.sha, self.sha)
+        self.assertEqual(entry.module.name, "sample")
+        self.assertIn(self.cache.resolve(), entry.module_dir.parents)
+        self.assertNotIn(self.registry_dir.resolve(), entry.module_dir.parents)
+
+    def test_external_entry_runs_entrypoint_from_fetched_tree(self) -> None:
+        registry = self.load(self.document())
+        results = registry.dispatch({"type": "daily_digest", "title": "e"})
+        self.assertEqual([(item.module, item.status) for item in results], [("sample", "delivered")])
+        entry = registry.entries[0]
+        self.assertTrue((entry.module_dir / "record.jsonl").is_file())
+        self.assertFalse((self.registry_dir / "record.jsonl").exists())
+
+    def test_pin_without_loader_is_rejected(self) -> None:
+        with self.assertRaises(RegistryValidationError):
+            validate_registry(self.document(), registry_dir=self.registry_dir)
+
+    def test_invalid_pin_values_are_rejected_structurally(self) -> None:
+        for value in ("main", "latest", self.sha[:7], self.sha + "0", "g" * 40, 123, True, "", None):
+            with self.subTest(value=value):
+                with self.assertRaises(RegistryValidationError):
+                    validate_registry(
+                        self.document(self.external_entry(sha=value)),
+                        registry_dir=self.registry_dir,
+                        loader=self.loader,
+                    )
+
+    def test_unavailable_source_is_isolated_and_visible(self) -> None:
+        write_module(self.registry_dir, "good", RECORD_SCRIPT)
+        registry = self.load(
+            self.document(
+                {"name": "good", "repo": "test/good", "manifest": "modules/good/module.yml"},
+                self.external_entry(repo="test/absent"),
+            )
+        )
+        self.assertEqual([entry.name for entry in registry.entries], ["good"])
+        self.assertEqual([(failure.name, failure.reason) for failure in registry.failures],
+                         [("sample", "git-failed")])
+        results = [(item.module, item.status) for item in registry.dispatch({"type": "daily_digest"})]
+        self.assertIn(("good", "delivered"), results)
+        self.assertIn(("sample", "error"), results)
+        health = {(item.module, item.status) for item in registry.healthchecks()}
+        self.assertIn(("sample", "unhealthy"), health)
+
+    def test_failed_external_module_does_not_fall_back_to_local_manifest(self) -> None:
+        # Локальная копия с тем же именем и путём манифеста не должна
+        # подхватиться, если внешний источник не загрузился (fallback запрещён).
+        marker = self.registry_dir / "fallback-marker"
+        (self.registry_dir / "module.yml").write_text(
+            yaml.safe_dump(MANIFEST, sort_keys=False), encoding="utf-8"
+        )
+        (self.registry_dir / "run.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8"
+        )
+        registry = self.load(self.document(self.external_entry(repo="test/absent")))
+        self.assertEqual(registry.entries, ())
+        self.assertEqual(len(registry.failures), 1)
+        registry.dispatch({"type": "daily_digest"})
+        self.assertFalse(marker.exists())
+
+    def test_manifest_symlink_escape_is_rejected(self) -> None:
+        outside = self.base / "outside-module.yml"
+        outside.write_text(yaml.safe_dump(MANIFEST, sort_keys=False), encoding="utf-8")
+        escape_sha = self.fixture.commit_symlink("module.yml", str(outside), "escape")
+        self.fixture.publish()
+        registry = self.load(self.document(self.external_entry(sha=escape_sha)))
+        self.assertEqual(registry.entries, ())
+        self.assertEqual(registry.failures[0].reason, "manifest-escape")
+
+    def test_entrypoint_traversal_is_rejected(self) -> None:
+        bad_sha = self.fixture.commit(
+            {
+                "module.yml": yaml.safe_dump(
+                    dict(MANIFEST, entrypoint="../escape.py"), sort_keys=False
+                ),
+                "escape.py": "print('escape')\n",
+            },
+            "traversal",
+        )
+        self.fixture.publish()
+        registry = self.load(self.document(self.external_entry(sha=bad_sha)))
+        self.assertEqual(registry.entries, ())
+        self.assertEqual(registry.failures[0].reason, "manifest-invalid")
+
+    def test_unknown_pin_is_fail_closed(self) -> None:
+        registry = self.load(self.document(self.external_entry(sha="f" * 40)))
+        self.assertEqual(registry.entries, ())
+        self.assertIn(registry.failures[0].reason, {"git-failed", "pin-mismatch"})
+
+    def test_duplicate_name_is_rejected_before_fetch(self) -> None:
+        with self.assertRaises(RegistryValidationError):
+            self.load(self.document(self.external_entry(), self.external_entry(sha="a" * 40)))
+
+    def test_same_manifest_in_distinct_sources_is_allowed(self) -> None:
+        second = GitModuleFixture(self.base / "remote", repo="test/second", work_name="work-two")
+        second_sha = second.commit(
+            {
+                "module.yml": yaml.safe_dump(dict(MANIFEST, name="second"), sort_keys=False),
+                "run.py": RECORD_SCRIPT,
+            },
+            "second",
+        )
+        second.publish()
+        registry = self.load(
+            self.document(
+                self.external_entry(),
+                {
+                    "name": "second",
+                    "repo": "test/second",
+                    "manifest": "module.yml",
+                    "sha": second_sha,
+                },
+            )
+        )
+        self.assertEqual(registry.failures, ())
+        self.assertEqual({entry.name for entry in registry.entries}, {"sample", "second"})
+
+    def test_bus_keeps_append_and_delivers_others_when_external_fails(self) -> None:
+        write_module(self.registry_dir, "good", RECORD_SCRIPT)
+        registry = self.load(
+            self.document(
+                {"name": "good", "repo": "test/good", "manifest": "modules/good/module.yml"},
+                self.external_entry(repo="test/absent"),
+            )
+        )
+        store = EventStore(self.base / "events.jsonl")
+        bus = EventBus(store, registry=registry)
+        result = bus.publish({"type": "daily_digest", "title": "bus"})
+        self.assertTrue(result.append.appended)
+        self.assertEqual(len(store.read_events()), 1)
+        statuses = {(item.module, item.status) for item in result.modules}
+        self.assertIn(("good", "delivered"), statuses)
+        self.assertIn(("sample", "error"), statuses)
 
 
 if __name__ == "__main__":

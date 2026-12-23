@@ -79,6 +79,13 @@ cp -r modules/_template modules/my-module
    python3 -m fah_connection.modules --registry modules.json --health
    ```
 
+   Две модели записи: вендоринг (код модуля в дереве `fah-connection`, запись
+   без `sha`) или внешний pinned-модуль (`{name, repo, manifest, sha}` с полным
+   40-hex commit SHA). Во втором случае loader забирает источник строго на
+   этом SHA во внешний кэш (`FAH_MODULE_CACHE`, вне дерева шины) и исполняет
+   fetched-дерево; ветки/теги/`latest` запрещены. Для приватного источника
+   нужен `FAH_MODULE_FETCH_TOKEN` в env шины (модулю он не передаётся).
+
 7. **Тесты**: добавьте `tests/test_my_module.py` по образцу
    `tests/test_hello_export.py` (unit без сети, фейковый транспорт) и
    прогоните suite:
@@ -142,10 +149,12 @@ cp -r modules/_template modules/my-module
 }
 ```
 
-`manifest` — путь к `module.yml` внутри каталога реестра, имя записи обязано
-совпадать с `name` из манифеста. Дубликаты `name`/`manifest`, неизвестные
-ключи и выход за каталог реестра запрещены. До первого успешного healthcheck
-модуль можно держать с `enabled: false`.
+`manifest` — путь к `module.yml` внутри каталога реестра (или внутри fetched-
+дерева, если у записи есть `sha`), имя записи обязано совпадать с `name` из
+манифеста. Дубликаты `name`/`manifest`, неизвестные ключи и выход за каталог
+реестра запрещены. Внешняя запись добавляет `"sha": "<полный 40-hex commit
+SHA>"`; без `sha` модуль считается вендоренным в дерево. До первого успешного
+healthcheck модуль можно держать с `enabled: false`.
 
 ## Секреты
 

@@ -38,6 +38,7 @@ from .executor import (
     run_entrypoint,
 )
 from .manifest import NAME_RE, load_manifest
+from .sources import ModuleSourceError, ModuleSourceLoader, normalize_pin
 
 __all__ = [
     "HealthResult",
@@ -45,6 +46,7 @@ __all__ = [
     "ModuleRegistry",
     "ModuleResult",
     "RegistryEntry",
+    "RegistryFailure",
     "RegistryValidationError",
     "load_registry",
     "validate_registry",
@@ -59,7 +61,7 @@ REGISTRY_MANIFEST_RE = re.compile(
     r"^(?!.*(?:^|/)\.\.(?:/|$))(?:[A-Za-z0-9_.@+-]+/)*module\.(?:yml|yaml)$"
 )
 REGISTRY_KEYS = frozenset({"version", "modules"})
-REGISTRY_ENTRY_KEYS = frozenset({"name", "repo", "manifest", "enabled"})
+REGISTRY_ENTRY_KEYS = frozenset({"name", "repo", "manifest", "enabled", "sha"})
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_MODULES = 64
 
@@ -113,16 +115,35 @@ class RegistryEntry:
     enabled: bool
     module: Module
     manifest_path: Path
+    sha: str | None = None
 
     @property
     def module_dir(self) -> Path:
         return self.manifest_path.parent
 
     @property
+    def external(self) -> bool:
+        return self.sha is not None
+
+    @property
     def effective_enabled(self) -> bool:
         """Оба переключателя (реестр и манифест) должны быть true (fail-closed)."""
 
         return self.enabled and self.module.enabled
+
+
+@dataclass(frozen=True)
+class RegistryFailure:
+    """Внешний модуль, источник которого не загрузился: он НИКОГДА не исполняется.
+
+    Ошибка изолирована на уровне записи (остальные модули доставляются), но не
+    скрывается: CLI/шина печатают её, dispatch возвращает статус ``error``.
+    """
+
+    name: str
+    repo: str
+    sha: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -160,12 +181,21 @@ def _text(value: Any, field: str) -> str:
     return value.strip()
 
 
-def validate_registry(
+def _validate_registry(
     document: Mapping[str, Any],
     *,
     registry_dir: str | Path = ".",
-) -> tuple[RegistryEntry, ...]:
-    """Провалидировать modules.json и загрузить все module.yml (fail-closed)."""
+    loader: ModuleSourceLoader | None = None,
+) -> tuple[tuple[RegistryEntry, ...], tuple[RegistryFailure, ...]]:
+    """Провалидировать modules.json и загрузить все module.yml (fail-closed).
+
+    Запись без ``sha`` — вендоренный модуль: манифест обязан лежать внутри
+    каталога реестра (прежний контракт). Запись с ``sha`` (полный 40-hex commit
+    SHA) — внешний модуль: источник материализуется загрузчиком строго на пине,
+    манифест валидируется по fetched-дереву. Ошибка загрузки внешнего источника
+    не роняет остальные записи: она возвращается как :class:`RegistryFailure`
+    (без fallback на ветку/вендоренную копию).
+    """
     if not isinstance(document, Mapping):
         raise RegistryValidationError("registry root must be an object")
     unknown = set(document) - REGISTRY_KEYS
@@ -184,8 +214,11 @@ def validate_registry(
 
     base = Path(registry_dir).resolve()
     entries: list[RegistryEntry] = []
+    failures: list[RegistryFailure] = []
     seen_names: set[str] = set()
-    seen_manifests: set[str] = set()
+    # Уникальность манифеста — в пределах его источника: вендоренные записи
+    # делят каталог реестра, внешние живут в своих fetched-деревьях repo@sha.
+    seen_manifests: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_modules):
         where = f"modules[{index}]"
         if not isinstance(raw, Mapping):
@@ -213,12 +246,61 @@ def validate_registry(
         enabled = raw.get("enabled", True)
         if not isinstance(enabled, bool):
             raise RegistryValidationError(f"{where}.enabled must be a boolean")
+        sha_value = raw["sha"] if "sha" in raw else None
+        sha: str | None = None
+        if "sha" in raw:
+            try:
+                sha = normalize_pin(sha_value)
+            except ModuleSourceError as exc:
+                raise RegistryValidationError(f"{where}.sha: {exc.reason}") from exc
         if name in seen_names:
             raise RegistryValidationError(f"duplicate module name {name!r}")
-        if manifest_rel in seen_manifests:
+        manifest_key = ("" if sha is None else f"{repo}@{sha}", manifest_rel)
+        if manifest_key in seen_manifests:
             raise RegistryValidationError(f"duplicate module manifest {manifest_rel!r}")
         seen_names.add(name)
-        seen_manifests.add(manifest_rel)
+        seen_manifests.add(manifest_key)
+
+        if sha is not None:
+            if loader is None:
+                raise RegistryValidationError(
+                    f"{where}: external module pin (sha) requires a source loader "
+                    "(fail-closed)"
+                )
+            try:
+                source = loader.materialize(repo, sha)
+            except ModuleSourceError as exc:
+                failures.append(RegistryFailure(name, repo, sha, exc.reason))
+                continue
+            root = source.directory.resolve()
+            manifest_path = (root / manifest_rel).resolve()
+            if root not in manifest_path.parents:
+                failures.append(RegistryFailure(name, repo, sha, "manifest-escape"))
+                continue
+            if not manifest_path.is_file():
+                failures.append(RegistryFailure(name, repo, sha, "manifest-missing"))
+                continue
+            try:
+                manifest_document = load_manifest(manifest_path)
+            except ManifestError:
+                failures.append(RegistryFailure(name, repo, sha, "manifest-invalid"))
+                continue
+            module = _module_from_manifest(manifest_document)
+            if module.name != name:
+                failures.append(RegistryFailure(name, repo, sha, "manifest-name-mismatch"))
+                continue
+            entries.append(
+                RegistryEntry(
+                    name=name,
+                    repo=repo,
+                    manifest=manifest_rel,
+                    enabled=enabled,
+                    module=module,
+                    manifest_path=manifest_path,
+                    sha=sha,
+                )
+            )
+            continue
 
         manifest_path = (base / manifest_rel).resolve()
         if base not in manifest_path.parents:
@@ -246,12 +328,39 @@ def validate_registry(
                 manifest_path=manifest_path,
             )
         )
-    return tuple(entries)
+    return tuple(entries), tuple(failures)
+
+
+def validate_registry(
+    document: Mapping[str, Any],
+    *,
+    registry_dir: str | Path = ".",
+    loader: ModuleSourceLoader | None = None,
+) -> tuple[RegistryEntry, ...]:
+    """Строгая валидация: любая ошибка источника поднимается как исключение.
+
+    Для загрузки шины с изоляцией ошибок внешних модулей используется
+    :meth:`ModuleRegistry.from_dict` (он сохраняет их как ``failures``).
+    """
+    entries, failures = _validate_registry(
+        document, registry_dir=registry_dir, loader=loader
+    )
+    if failures:
+        first = failures[0]
+        raise RegistryValidationError(
+            f"module {first.name!r} failed to load ({first.reason})"
+        )
+    return entries
 
 
 class ModuleRegistry:
-    def __init__(self, entries: Sequence[RegistryEntry]) -> None:
+    def __init__(
+        self,
+        entries: Sequence[RegistryEntry],
+        failures: Sequence[RegistryFailure] = (),
+    ) -> None:
         self.entries = tuple(entries)
+        self.failures = tuple(failures)
 
     @property
     def modules(self) -> tuple[Module, ...]:
@@ -263,8 +372,12 @@ class ModuleRegistry:
         document: Mapping[str, Any],
         *,
         registry_dir: str | Path = ".",
+        loader: ModuleSourceLoader | None = None,
     ) -> "ModuleRegistry":
-        return cls(validate_registry(document, registry_dir=registry_dir))
+        entries, failures = _validate_registry(
+            document, registry_dir=registry_dir, loader=loader
+        )
+        return cls(entries, failures)
 
     @staticmethod
     def _read_registry(path: Path) -> bytes:
@@ -295,7 +408,12 @@ class ModuleRegistry:
         return raw
 
     @classmethod
-    def load(cls, path: str | os.PathLike[str] | None = None) -> "ModuleRegistry":
+    def load(
+        cls,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        loader: ModuleSourceLoader | None = None,
+    ) -> "ModuleRegistry":
         registry_path = Path(path) if path is not None else default_registry_path()
         raw = cls._read_registry(registry_path)
         try:
@@ -306,7 +424,13 @@ class ModuleRegistry:
             raise RegistryValidationError(
                 f"{registry_path}: invalid registry JSON at line {exc.lineno}, column {exc.colno}"
             ) from exc
-        return cls.from_dict(document, registry_dir=registry_path.resolve().parent)
+        # Штатная среда шины: источник внешних модулей из env (кэш вне дерева).
+        effective_loader = loader if loader is not None else ModuleSourceLoader()
+        return cls.from_dict(
+            document,
+            registry_dir=registry_path.resolve().parent,
+            loader=effective_loader,
+        )
 
     @staticmethod
     def _subscribes(module: Module, event: Mapping[str, Any]) -> bool:
@@ -344,7 +468,10 @@ class ModuleRegistry:
         return HealthResult(entry.name, "healthy" if healthy else "unhealthy")
 
     def healthchecks(self, *, parent_env: Mapping[str, str] | None = None) -> list[HealthResult]:
-        return [self.check_health(entry, parent_env=parent_env) for entry in self.entries]
+        results = [self.check_health(entry, parent_env=parent_env) for entry in self.entries]
+        # Не загрузившийся внешний источник не «здоров» и не скрывается.
+        results.extend(HealthResult(failure.name, "unhealthy") for failure in self.failures)
+        return results
 
     def dispatch(
         self,
@@ -379,6 +506,9 @@ class ModuleRegistry:
                 # Изоляция: сбой в обработке одного модуля не прерывает
                 # доставку остальным и не поднимается в шину.
                 results.append(ModuleResult(module.name, "error"))
+        # Не загрузившийся внешний модуль виден в результате, но не исполняется
+        # и не подменяется вендоренной копией (fail-closed, без fallback).
+        results.extend(ModuleResult(failure.name, "error") for failure in self.failures)
         return results
 
     def _dispatch_one(
@@ -425,10 +555,22 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RegistryValidationError) as exc:
         print(f"registry invalid: {exc}", file=sys.stderr)
         return 2
+    for failure in registry.failures:
+        print(
+            f"{failure.name}: failed to load external module "
+            f"({failure.repo}@{failure.sha[:12]}, {failure.reason})",
+            file=sys.stderr,
+        )
     if not args.health:
+        if registry.failures:
+            print(
+                f"registry degraded: {len(registry.entries)} modules, "
+                f"{len(registry.failures)} failed"
+            )
+            return 1
         print(f"registry ok: {len(registry.entries)} modules")
         return 0
-    unhealthy = False
+    unhealthy = bool(registry.failures)
     for result in registry.healthchecks():
         print(f"{result.module}: {result.status}")
         unhealthy = unhealthy or result.status == "unhealthy"
