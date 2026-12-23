@@ -155,18 +155,26 @@ follow-up (нужен `contents: write` + commit или внешнее хран�
 
 - `version` — целое `1`;
 - `modules` — список записей, у каждой только `name`, `repo`, `manifest`,
-  `enabled`;
+  `enabled`, `sha` (последнее поле опционально);
 - `manifest` — безопасный относительный путь к `module.yml` **внутри каталога
   реестра** (по умолчанию `module.yml`); манифест обязан существовать, а его
-  `name` совпадать с именем записи;
+  `name` совпадать с именем записи. Для записи с `sha` тот же путь трактуется
+  относительно fetched-дерева внешнего репозитория;
 - `enabled` — bool, по умолчанию `true`. Модуль исполняется, только если
-  включён и в реестре, и в манифесте (fail-closed).
+  включён и в реестре, и в манифесте (fail-closed);
+- `sha` — опциональный полный 40-hex commit SHA внешнего leaf-модуля. Запись
+  **без** `sha` вендорена: код и манифест живут в дереве `fah-connection`.
+  Запись **с** `sha` означает внешний источник: loader забирает `repo` строго
+  на этом SHA во внешний кэш и исполняет fetched-дерево (см. «Внешние
+  pinned-модули»).
 
 Неизвестные ключи, дубликаты `name`/`manifest`, несуществующие манифесты,
 выход за каталог реестра и невалидный JSON (включая дубликаты JSON-ключей) —
 ошибка. Одно задокументированное отличие от core-валидатора: несколько
 модулей могут быть вендорены в один репозиторий шины, поэтому `repo` не
-обязан быть уникальным (уникальны `name` и `manifest`).
+обязан быть уникальным (уникальны `name` и манифест в пределах источника).
+Для внешних записей `manifest` уникален в пределах `repo@sha`, а не всего
+реестра: два разных репозитория могут иметь `module.yml` в корне.
 
 ### module.yml
 
@@ -202,7 +210,8 @@ python3 -m fah_connection.modules --registry modules.json --health
 Модуль не импортируется в процесс шины. Каждый entrypoint и healthcheck
 запускается отдельным процессом (`fah_connection/executor.py`):
 
-- `cwd` — каталог модуля (каталог его `module.yml`);
+- `cwd` — каталог модуля (каталог его `module.yml`; для внешнего pinned-
+  модуля это fetched-каталог в кэше, см. ниже);
 - таймаут: 30 с на entrypoint, 5 с на healthcheck (http/tcp — из манифеста);
 - окружение процесса: только `PATH`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR`,
   `PYTHONPATH` (каталог модуля + корень шины) и значения
@@ -217,18 +226,32 @@ python3 -m fah_connection.modules --registry modules.json --health
 - падение, таймаут или нездоровый healthcheck модуля дают статус в результате
   и не прерывают остальных. Ошибка самого реестра не откатывает append.
 
-## Подключение leaf-репозитория
+## Подключение leaf-модуля
 
 `module.yml` — готовый шаблон манифеста нового leaf-модуля. Он не содержит
-значений секретов и может быть скопирован в отдельный репозиторий:
+значений секретов и может быть скопирован в отдельный репозиторий. Есть две
+механические модели подключения, обе без правок ядра:
+
+**A. Вендоринг (по умолчанию; так живут все текущие записи `modules.json`)**
 
 1. `manage/repo-new` создаёт leaf-репозиторий и копирует в него
    `module.yml` как отправную точку.
 2. Leaf реализует `entrypoint` и `healthcheck`, объявленные в манифесте, и
    публикует события из контракта выше.
-3. PR в `fah-connection` добавляет или обновляет запись в
-   `modules.json`. Core не меняется: ядро читает реестр и вызывает модули по
-   их entrypoint.
+3. PR в `fah-connection` добавляет код модуля в дерево (например,
+   `modules/<name>/`) и запись в `modules.json` **без** `sha`.
+4. Провенанс копии (upstream repo + SHA, с которого скопирован код) и правило
+   обновления (новый PR на новый upstream SHA) фиксируются в README модуля
+   или каталога. Core не меняется.
+
+**B. Внешний pinned-модуль (`sha`)**
+
+1. Leaf живёт в своём репозитории; PR в `fah-connection` добавляет только
+   запись `{name, repo, manifest, sha}` с полным 40-hex commit SHA.
+2. Loader забирает источник строго на этом SHA во внешний кэш и исполняет
+   fetched-дерево; ветки, теги, `latest` и сокращённые SHA запрещены.
+3. Для приватного источника нужен `FAH_MODULE_FETCH_TOKEN` в env шины
+   (см. «Внешние pinned-модули»).
 4. После merge запускается health-check. До успешной проверки новый модуль
    можно оставить с `enabled: false`.
 
@@ -239,15 +262,47 @@ python3 -m fah_connection.manifest module.yml --json
 ```
 
 Примеры leaf-модулей: Telegram (`connectors/telegram/send.py`), console
-(`fah_connection/console.py`), NYAD и hello-export
-(`modules/hello-export/`). Для NYAD и hello-export используется тот же
-формат `module.yml`; код NYAD находится в его отдельном репозитории, а
-hello-export вендорен в шину в `modules/hello-export/`.
+(`fah_connection/console.py`) и вендоренные `modules/hello-export/`,
+`modules/webhook-notify/`, `modules/telegram-digest/`,
+`modules/github-issue-sync/`. NYAD пока не имеет записи в `modules.json`:
+его внешний `repo@sha` не предоставлен владельцем, поэтому как внешний модуль
+он не упражняется (выдумывать источник запрещено).
+
+## Внешние pinned-модули (loader `repo@sha`)
+
+Запись реестра с `sha` материализуется до валидации манифестов отдельной
+стадией (`fah_connection/sources.py`):
+
+- источник — только `https://github.com/<repo>.git` (в тестах подменяется
+  локальным `file://`), доступ строго в pinned commit SHA;
+- кэш: `FAH_MODULE_CACHE` или `$XDG_CACHE_HOME/fah-connection/modules`
+  (по умолчанию `~/.cache/...`), **вне дерева `fah-connection`**; кэш внутри
+  дерева шины отвергается;
+- после checkout детерминированно проверяется `HEAD == sha`; кэш с чужим
+  `HEAD` или изменёнными отслеживаемыми файлами пересоздаётся;
+- fetched `module.yml` валидируется тем же строгим контрактом, а `entrypoint`/
+  манифест перепроверяются на traversal и symlink-выход из fetched-дерева
+  после checkout; `executor` запускает модуль с `cwd` = каталог fetched-
+  манифеста;
+- fail-closed: недоступный repo, отсутствующий SHA, расхождение pin и
+  checkout, symlink-выход — запись попадает в `failures`; она **никогда** не
+  исполняется и не подменяется вендоренной копией или веткой. Остальные
+  модули доставляются, append события не откатывается. `python3 -m
+  fah_connection.modules --registry modules.json` печатает причину и выходит
+  с кодом 1, шина пишет предупреждение в stderr, dispatch возвращает статус
+  `error`;
+- секреты: токен приватного источника читается только из
+  `FAH_MODULE_FETCH_TOKEN` в env загрузчика и передаётся git через
+  env-конфигурацию (не argv, не логи). Модулю он не передаётся никогда,
+  даже если объявлен в `required_secrets` (`executor.LOADER_ONLY_ENV`). Тексты
+  ошибок загрузчика не содержат URL, stderr git или токен.
 
 ## hello-export
 
-Эталонный модуль E2E-1 (`modules/hello-export/`): вендорен в шину на
-фиксированном SHA, пока нет загрузчика `repo@sha`.
+Эталонный модуль E2E-1 (`modules/hello-export/`): вендорен в шину в
+`modules/hello-export/`. Загрузчик `repo@sha` для внешних модулей существует
+(см. выше), но hello-export остаётся вендоренным: его внешний pinned-источник
+не предоставлен, а придумывать `repo@sha` запрещено.
 
 - `hello_export/events.py`: `consume(event) -> bool` дописывает событие
   строкой JSONL в `FAH_HELLO_EXPORT_OUT` (или `data/hello-export.jsonl`) и
@@ -302,6 +357,6 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s connectors/telegram -p 'test_*.py' -v
 ```
 
-Тесты используют временные модули и mock HTTP/sleep: секретов и сети не
-требуют. Зависимости: `requirements.txt` (PyYAML для строгого разбора
-`module.yml`).
+Тесты используют временные модули, локальные временные git-репозитории для
+loader и mock HTTP/sleep: секретов и сети не требуют. Зависимости:
+`requirements.txt` (PyYAML для строгого разбора `module.yml`).

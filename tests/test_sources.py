@@ -1,0 +1,181 @@
+"""Loader внешних модулей repo@sha: pin, кэш вне дерева, fail-closed, без сети."""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from fah_connection.executor import module_env
+from fah_connection.sources import (
+    ModuleSourceError,
+    ModuleSourceLoader,
+    default_cache_dir,
+    normalize_pin,
+)
+from support import ROOT, GitModuleFixture, run_git
+
+PATH_ENV = {"PATH": os.environ.get("PATH", os.defpath)}
+
+
+class SourceLoaderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tempdir.name)
+        self.fixture = GitModuleFixture(self.base / "remote")
+        self.sha_one = self.fixture.commit(
+            {"module.yml": "name: sample\n", "run.py": "print('one')\n"}, "one"
+        )
+        self.sha_two = self.fixture.commit(
+            {"module.yml": "name: sample\n", "run.py": "print('two')\n"}, "two"
+        )
+        self.fixture.publish()
+        self.cache = self.base / "cache"
+        self.loader = ModuleSourceLoader(
+            cache_dir=self.cache,
+            remote_base=self.fixture.remote_base,
+            env=dict(PATH_ENV),
+        )
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_materializes_the_pinned_commit(self) -> None:
+        source = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(source.sha, self.sha_one)
+        self.assertEqual(source.directory, (self.cache / f"test@sample-{self.sha_one}").resolve())
+        self.assertEqual((source.directory / "run.py").read_text(encoding="utf-8"), "print('one')\n")
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=source.directory), self.sha_one)
+
+    def test_pin_is_normalized_and_uppercase_is_accepted(self) -> None:
+        source = self.loader.materialize("test/sample", self.sha_two.upper())
+        self.assertEqual(source.sha, self.sha_two)
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=source.directory), self.sha_two)
+
+    def test_cache_is_reused(self) -> None:
+        first = self.loader.materialize("test/sample", self.sha_one)
+        second = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(first.directory, second.directory)
+
+    def test_cache_with_foreign_head_is_refetched(self) -> None:
+        # Кэш на другой коммит под чужим ключом: HEAD != pin обязан привести
+        # к перезагрузке, а не к тихому использованию чужого дерева.
+        source = self.loader.materialize("test/sample", self.sha_two)
+        wrong_key = self.cache / f"test@sample-{self.sha_one}"
+        source.directory.rename(wrong_key)
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"), "print('one')\n"
+        )
+
+    def test_modified_cache_is_discarded(self) -> None:
+        source = self.loader.materialize("test/sample", self.sha_one)
+        (source.directory / "run.py").write_text("tampered\n", encoding="utf-8")
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"), "print('one')\n"
+        )
+
+    def test_missing_pin_is_fail_closed(self) -> None:
+        with self.assertRaises(ModuleSourceError) as caught:
+            self.loader.materialize("test/sample", "0" * 40)
+        self.assertIn(caught.exception.reason, {"git-failed", "pin-mismatch"})
+        self.assertNotIn("file://", str(caught.exception))
+        self.assertNotIn(str(self.base), str(caught.exception))
+
+    def test_missing_repo_is_fail_closed(self) -> None:
+        with self.assertRaises(ModuleSourceError) as caught:
+            self.loader.materialize("test/absent", self.sha_one)
+        self.assertNotIn("file://", str(caught.exception))
+        self.assertNotIn(self.fixture.remote_base, str(caught.exception))
+
+    def test_invalid_pins_are_rejected(self) -> None:
+        for value in (
+            "main",
+            "latest",
+            "HEAD",
+            self.sha_one[:7],
+            self.sha_one + "0",
+            "g" * 40,
+            "",
+            123,
+            None,
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ModuleSourceError) as caught:
+                    normalize_pin(value)
+                self.assertEqual(caught.exception.reason, "pin-invalid")
+
+    def test_repo_path_traversal_is_rejected(self) -> None:
+        for repo in (
+            "../escape",
+            "owner/../x",
+            "owner/x/../../y",
+            "/absolute/path",
+            "owner\\x",
+            "owner/x/y",
+            "",
+        ):
+            with self.subTest(repo=repo):
+                with self.assertRaises(ModuleSourceError) as caught:
+                    self.loader.materialize(repo, self.sha_one)
+                self.assertEqual(caught.exception.reason, "repo-invalid")
+
+    def test_cache_symlink_is_rejected(self) -> None:
+        self.cache.mkdir(parents=True)
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.cache / f"test@sample-{self.sha_one}").symlink_to(outside)
+        with self.assertRaises(ModuleSourceError) as caught:
+            self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(caught.exception.reason, "cache-invalid")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_cache_inside_connection_tree_is_rejected(self) -> None:
+        with mock.patch("fah_connection.sources.CONNECTION_ROOT", self.base):
+            loader = ModuleSourceLoader(
+                cache_dir=self.base / "cache-inside",
+                remote_base=self.fixture.remote_base,
+                env=dict(PATH_ENV),
+            )
+            with self.assertRaises(ModuleSourceError) as caught:
+                loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(caught.exception.reason, "cache-invalid")
+
+    def test_default_cache_is_outside_the_connection_tree(self) -> None:
+        cache = default_cache_dir({"XDG_CACHE_HOME": str(self.base / "xdg")})
+        self.assertEqual(cache, self.base / "xdg" / "fah-connection" / "modules")
+        self.assertNotIn(ROOT, cache.parents)
+        override = default_cache_dir({"FAH_MODULE_CACHE": str(self.base / "explicit")})
+        self.assertEqual(override, self.base / "explicit")
+
+    def test_fetch_token_never_reaches_module_env_or_errors(self) -> None:
+        token = "super-secret-token-value"
+        loader = ModuleSourceLoader(
+            cache_dir=self.cache,
+            remote_base=self.fixture.remote_base,
+            env={**PATH_ENV, "FAH_MODULE_FETCH_TOKEN": token},
+        )
+        source = loader.materialize("test/sample", self.sha_one)
+        self.assertNotIn(token, str(source))
+        with self.assertRaises(ModuleSourceError) as caught:
+            loader.materialize("test/absent", self.sha_one)
+        self.assertNotIn(token, str(caught.exception))
+        # Окружение модуля строится отдельно от env загрузчика: токен не
+        # передаётся даже если модуль объявил это имя в required_secrets.
+        module = SimpleNamespace(required_secrets=("FAH_MODULE_FETCH_TOKEN", "FAH_TEST_SECRET"))
+        env = module_env(
+            module,
+            source.directory,
+            {**PATH_ENV, "FAH_MODULE_FETCH_TOKEN": token, "FAH_TEST_SECRET": "module-secret"},
+        )
+        self.assertNotIn("FAH_MODULE_FETCH_TOKEN", env)
+        self.assertNotIn(token, env.values())
+        self.assertEqual(env.get("FAH_TEST_SECRET"), "module-secret")
+
+
+if __name__ == "__main__":
+    unittest.main()

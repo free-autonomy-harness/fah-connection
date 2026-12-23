@@ -35,6 +35,11 @@ EXIT_SKIPPED = 3
 # не содержат секретов. Всё остальное из environ родителя модулю не передаётся.
 BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR")
 
+# Переменные инфраструктуры загрузчика внешних модулей (fah_connection.sources):
+# токен fetch принадлежит загрузчику и не передаётся модулю никогда, даже если
+# он объявил это имя в required_secrets.
+LOADER_ONLY_ENV = frozenset({"FAH_MODULE_FETCH_TOKEN"})
+
 
 @dataclass(frozen=True)
 class RunResult:
@@ -66,6 +71,8 @@ def module_env(
     source = os.environ if parent is None else parent
     env = base_env(module_dir, source)
     for name in module.required_secrets:
+        if name in LOADER_ONLY_ENV:
+            continue
         value = source.get(name)
         if value:
             env[name] = value

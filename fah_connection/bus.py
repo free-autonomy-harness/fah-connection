@@ -143,6 +143,13 @@ class EventBus:
                 file=sys.stderr,
             )
             return None
+        for failure in self.registry.failures:
+            print(
+                f"[bus] module {failure.name!r} unavailable: "
+                f"external source {failure.repo}@{failure.sha[:12]} "
+                f"({failure.reason}); it will not run and is not replaced",
+                file=sys.stderr,
+            )
         return self.registry
 
     @staticmethod
