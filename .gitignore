@@ -1,5 +1,11 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-*.delivery/
+# Durable event-store (fah-core#299): карантин повреждённого хвоста, ack-журнал
+# и битый ledger никогда не коммитятся; delivery-ledger коммитится как durable
+# источник received_by (вариант A: contents:write + commit-шаг).
 *.quarantine
+*.corrupt
+*.acks.jsonl
+*.delivery/*
+!*.delivery/*.json

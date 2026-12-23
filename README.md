@@ -20,6 +20,7 @@ modules/hello-export/
 fah_connection/
   bus.py                         # store-first publish + dispatch
   event_store.py                 # нормализация, канонический id, JSONL append
+  durable_store.py               # durable commit+push event-store для GitHub Actions
   event_store.schema.json        # машиночитаемое зеркало контракта fah-event/v1
   manifest.py                    # строгая валидация module.yml
   modules.py                     # валидация modules.json + изоляция модулей
@@ -129,10 +130,55 @@ append, затем читает сохранённый объект обратн
 Console и Telegram являются только потребителями store.
 
 Путь к хранилищу переопределяется переменной `FAH_EVENT_STORE`, путь к
-реестру — `FAH_MODULES`. Workflow `integrations / telegram` запущен с
-`permissions: contents: read`, поэтому append внутри GitHub Actions живёт
-только на runner и не коммитится обратно; публикация durable store остаётся
-follow-up (нужен `contents: write` + commit или внешнее хранилище).
+реестру — `FAH_MODULES`.
+
+### Durable event-store в GitHub Actions (fah-core#299, вариант A)
+
+Локальный JSONL и `EventStore` остаются дефолтом и fallback. Для workflow
+`integrations / telegram` выбран **вариант A**: `contents: write` + commit-шаг в
+этом же репозитории (`fah_connection/durable_store.py`), без внешнего сервиса.
+Вариант B (внешнее хранилище) не реализуется: он требует нового сервиса или
+секрета, то есть отдельного решения владельца.
+
+Ключевые решения:
+
+- **Сериализация.** У workflow есть `concurrency`-группа event-store с
+  `cancel-in-progress: false`. Это не заменяет retry: GitHub держит максимум
+  один pending run, третий dispatch может вытеснить pending (payload теряется
+  на уровне GHA). Push-конфликт разрешает ограниченный retry-цикл
+  (`--attempts`, по умолчанию 5): `git fetch origin` → `reset --hard
+  origin/<branch>` → заново `EventStore.append` к свежему дереву
+  (идемпотентность по каноническому id перепроверяется; локальная копия не
+  «приклеивается» поверх чужой) → commit → push. Исчерпание попыток — падающий
+  run (`DurableStoreError`), не тихий успех; force-push запрещён.
+- **Порядок (A2).** commit события → доставка модулям → commit
+  delivery-ledger. Окно дублей: сбой между commit события и доставкой повторит
+  доставку всем модулям; сбой между доставкой и commit ledger повторит
+  доставку модулям, чей success не закоммичен. Семантика доставки —
+  at-least-once (не ровно один раз), это зафиксировано, а не подразумевается.
+- **Ledger.** Коммитится отдельным commit-шагом после доставки в
+  `data/events.jsonl.delivery/<sha256(identity)>.json` (`.gitignore` сужен до
+  `*.delivery/*` + `!*.delivery/*.json`). На чистом runner повтор события
+  видит `received_by` и не перезапускает модули с `delivered`. Слияние при
+  push-гонке: `received_by` объединяется, `delivered` не понижается;
+  несовпадение identity или битый ledger — fail-closed.
+- **Права и секреты.** `contents: write` только у commit-job (`store`,
+  `ledger`); job доставки — `contents: read`, `persist-credentials: false`, в
+  его env нет `GITHUB_TOKEN`. Коммитятся только allowlist-пути
+  (`data/events.jsonl` и JSON ledger), автор `github-actions[bot]`,
+  неожиданные пути в worktree валят шаг, пустой commit при чистом дубликате не
+  создаётся. Секреты вычищаются `EventStore` до append; `.quarantine`,
+  `*.acks.jsonl` и `*.corrupt` не коммитятся никогда (карантин может
+  содержать значения до redaction).
+- **Fail-closed.** Повреждённый JSONL-префикс, конфликт ledger или ошибка push
+  после всех попыток дают ненулевой exit шага: событие не считается durable и
+  не доставляется. Невалидный payload (как и раньше) не меняет store и не
+  коммитится (skip, exit 0).
+
+Что вариант A не решает: `events.jsonl` растёт в git-истории неограниченно
+(ротация/compaction вне объёма), а значение секрета, ошибочно попавшее в
+коммит, остаётся в истории навсегда. Поэтому redaction обязателен до append, а
+права на запись имеет только commit-job.
 
 ## Реестр модулей
 

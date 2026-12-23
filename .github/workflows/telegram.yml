@@ -1,6 +1,9 @@
 name: integrations / telegram
 # P4.2: коннектор Telegram — события из work/notify и core/daily через
 # repository_dispatch. Падение коннектора не влияет на цикл харнеса (fail-soft).
+# P8.1-followup (fah-core#299): durable event-store варианта A — contents:write
+# и commit-шаг в этом же репозитории, без внешних сервисов. Порядок A2:
+# commit события -> доставка модулям -> commit delivery-ledger.
 
 on:
   repository_dispatch:
@@ -9,23 +12,105 @@ on:
 permissions:
   contents: read
 
+# Один event-store на репозиторий: параллельные dispatch не гоняют push.
+# Concurrency не заменяет retry: pending run может быть вытеснен третьим
+# dispatch (payload потеряется на уровне GHA), а push-конфликт между run
+# разрешается ограниченным retry-циклом в fah_connection.durable_store.
+concurrency:
+  group: integrations-telegram-event-store
+  cancel-in-progress: false
+
 jobs:
-  send:
+  store:
+    name: durable event-store (append + commit)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # write-токен только у commit-job; send-шаг его не получает.
+    permissions:
+      contents: write
+    outputs:
+      status: ${{ steps.persist.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Append event and commit durable store
+        id: persist
+        env:
+          EVENT_JSON: ${{ toJson(github.event.client_payload) }}
+          GIT_BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 -m fah_connection.durable_store append \
+            --repo . \
+            --store data/events.jsonl \
+            --branch "$GIT_BRANCH" \
+            --attempts 5
+
+  send:
+    name: deliver event to modules
+    needs: store
+    if: needs.store.outputs.status != 'invalid'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Send event to Telegram
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Send event to subscribers
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           EVENT_JSON: ${{ toJson(github.event.client_payload) }}
+        run: python3 connectors/telegram/send.py
+      - name: Upload delivery ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: delivery-ledger
+          path: |
+            data/events.jsonl.delivery
+            !data/events.jsonl.delivery/*.corrupt
+          if-no-files-found: ignore
+          retention-days: 1
+
+  ledger:
+    name: durable delivery ledger (commit)
+    needs: [store, send]
+    # Коммитим ledger и после сбоя send: частичные успехи не должны потеряться.
+    if: always() && needs.store.result == 'success' && needs.store.outputs.status != 'invalid'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Download delivery ledger
+        uses: actions/download-artifact@v4
+        with:
+          name: delivery-ledger
+          path: data/events.jsonl.delivery
+        # Артефакта может не быть (нет успешных доставок) — commit ниже это учтёт.
+        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Commit delivery ledger
+        env:
+          GIT_BRANCH: ${{ github.ref_name }}
         run: |
-          python connectors/telegram/send.py
+          python3 -m fah_connection.durable_store commit-ledger \
+            --repo . \
+            --ledger data/events.jsonl.delivery \
+            --branch "$GIT_BRANCH" \
+            --attempts 5
