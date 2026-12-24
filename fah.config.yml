@@ -1,0 +1,16 @@
+# Identity репозиториев харнеса (A-39): owner + repos (роль → каноническое
+# имя БЕЗ owner). Единый источник сверки имён в коде — canonical_repo()
+# лоадера соответствующего скриптового репо (core/scripts/common.py);
+# карта пинится хешем REPO_MAP_SHA256 там и в остальных репо (fail-closed).
+# В connection загрузчика пока нет (реестр модулей — modules.json, это
+# сам конфиг); файл фиксирует каноническую карту для консистентности.
+owner: free-autonomy-harness
+repos:
+  core: fah-core
+  manage: fah-manage-settings
+  verify: fah-verify
+  work: fah-work
+  shell: fah-shell
+  docs: fah-docs
+  connection: fah-connection
+  console: fah-console
