@@ -605,6 +605,85 @@ class BoundedEventReadTest(unittest.TestCase):
             _read_event_source("/dev/zero")
         self.assertIn("not a file", str(caught.exception))
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_read_event_file_limited_rejects_fifo_directly(self) -> None:
+        # Прямой вызов минует probe is_file() в _read_event_source, поэтому
+        # O_NONBLOCK здесь — единственный гард от блокировки на FIFO:
+        # мутант без O_NONBLOCK виснет в os.open(FIFO, O_RDONLY) до писателя,
+        # поток не завершится за 5 с и тест упадёт.
+        from fah_connection.durable_store import _read_event_file_limited
+
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "event.fifo"
+            os.mkfifo(fifo)
+            outcome: list[BaseException] = []
+
+            def read() -> None:
+                try:
+                    _read_event_file_limited(fifo)
+                except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                    outcome.append(exc)
+
+            thread = threading.Thread(target=read, daemon=True)
+            thread.start()
+            thread.join(5)
+            try:
+                self.assertFalse(
+                    thread.is_alive(),
+                    "_read_event_file_limited blocked on a FIFO (O_NONBLOCK missing)",
+                )
+            finally:
+                if thread.is_alive():
+                    # Разблокировать зависший os.open(O_RDONLY) писателем,
+                    # чтобы поток завершился до удаления tempdir.
+                    try:
+                        release = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        pass
+                    else:
+                        os.close(release)
+                    thread.join(1)
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], DurableStoreError)
+            self.assertIn("not a file", str(outcome[0]))
+
+    @unittest.skipUnless(os.path.exists("/dev/zero"), "/dev/zero is POSIX-only")
+    def test_read_event_file_limited_rejects_char_device_directly(self) -> None:
+        # Прямой вызов на не-REG: мутант без S_ISREG-отказа читает /dev/zero
+        # до лимита (MAX+1 нулей) и падает с «larger than» вместо «not a file».
+        from fah_connection.durable_store import _read_event_file_limited
+
+        with self.assertRaises(DurableStoreError) as caught:
+            _read_event_file_limited(Path("/dev/zero"))
+        self.assertIn("not a file", str(caught.exception))
+        self.assertNotIn("larger than", str(caught.exception))
+
+    def test_read_event_file_limited_rejects_directory_directly(self) -> None:
+        # Каталог — тоже не-REG: без S_ISREG-отказа получим OSError EISDIR
+        # из чтения, а не явный DurableStoreError «not a file».
+        from fah_connection.durable_store import _read_event_file_limited
+
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(DurableStoreError) as caught:
+                _read_event_file_limited(Path(temp))
+            self.assertIn("not a file", str(caught.exception))
+
+    def test_read_event_file_limited_reads_regular_file_bounded(self) -> None:
+        # Обычный файл читается как есть, а превышение лимита отвергается.
+        from fah_connection.durable_store import _read_event_file_limited
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "event.json"
+            payload = '{"type": "daily_digest"}'
+            path.write_text(payload, encoding="utf-8")
+            self.assertEqual(_read_event_file_limited(path), payload)
+            path.write_bytes(b"x" * MAX_EVENT_BYTES)
+            self.assertEqual(len(_read_event_file_limited(path)), MAX_EVENT_BYTES)
+            path.write_bytes(b"x" * (MAX_EVENT_BYTES + 1))
+            with self.assertRaises(DurableStoreError) as caught:
+                _read_event_file_limited(path)
+            self.assertIn("larger than", str(caught.exception))
+
     def test_valid_stdin_passes_byte_for_byte(self) -> None:
         # Нет git-repo в temp: append упадёт уже ПОСЛЕ чтения входа (status=failed,
         # rc 1). Важно здесь то, что JSON не отвергнут на этапе чтения входа.
