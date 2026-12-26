@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +23,7 @@ from fah_connection.durable_store import (
     DurableStoreError,
     GitEventStore,
     GitLedger,
+    MAX_EVENT_BYTES,
     merge_ledger,
     sanitize_git_output,
 )
@@ -491,6 +495,171 @@ class DurableStoreCliSecretRedactionTest(unittest.TestCase):
         self.assertNotIn(secret, content)
         self.assertNotIn("abc123", content)
         self.assertIn("***", content)
+
+
+class BoundedEventReadTest(unittest.TestCase):
+    """Находки №3+№4: чтение события в durable CLI ограничено и не блокируется.
+
+    stdin ('-') и файл-ветка --event читаются с лимитом MAX_EVENT_BYTES
+    (1 MiB, как bus-эталон); файл — через os.open(O_NONBLOCK) + fstat +
+    S_ISREG, FIFO/устройство отвергаются до чтения. Отказ = fail-closed:
+    «event rejected: …» без эха содержимого, status=invalid, exit 0.
+    """
+
+    def append_via_cli(
+        self, *extra: str, stdin_text: str | None = None
+    ) -> tuple[int, str, str, str]:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        from fah_connection.durable_store import main
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "github-output"
+            environment = {"GITHUB_OUTPUT": str(output)}
+            with mock.patch.dict(os.environ, environment), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                if stdin_text is None:
+                    code = main(["append", "--repo", temp, *extra])
+                else:
+                    real_stdin = sys.stdin
+                    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin_text.encode("utf-8")))
+                    try:
+                        code = main(["append", "--repo", temp, *extra])
+                    finally:
+                        sys.stdin = real_stdin
+            return code, stdout.getvalue(), stderr.getvalue(), output.read_text(encoding="utf-8")
+
+    def test_oversized_stdin_is_rejected_without_echo(self) -> None:
+        payload = '{"type": "daily_digest", "title": "' + "x" * (2 * 1024 * 1024) + '"}'
+        code, _, stderr, outputs = self.append_via_cli("--event", "-", stdin_text=payload)
+        self.assertEqual(code, 0)
+        self.assertIn("status=invalid", outputs)
+        self.assertIn("larger than", stderr)
+        # Содержимое входа не эхоится в сообщение об ошибке.
+        self.assertNotIn("x" * 1024, stderr)
+
+    def test_oversized_file_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            event = Path(temp) / "event.json"
+            with event.open("wb") as handle:
+                handle.truncate(MAX_EVENT_BYTES + 1)
+            code, _, stderr, outputs = self.append_via_cli("--event", str(event))
+        self.assertEqual(code, 0)
+        self.assertIn("status=invalid", outputs)
+        self.assertIn("larger than", stderr)
+
+    def test_valid_event_file_passes_byte_for_byte(self) -> None:
+        event = {"type": "daily_digest", "title": "t" * 4096}
+        raw = json.dumps(event, ensure_ascii=False)
+        self.assertLess(len(raw.encode("utf-8")), MAX_EVENT_BYTES)
+        # Границы лимита: ровно MAX_EVENT_BYTES проходит, MAX+1 — отказ.
+        prefix, suffix = '{"type": "daily_digest", "title": "', '"}'
+        filler = prefix + "f" * (MAX_EVENT_BYTES - len(prefix) - len(suffix)) + suffix
+        self.assertEqual(len(filler.encode("utf-8")), MAX_EVENT_BYTES)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "event.json"
+            path.write_text(raw + "\n", encoding="utf-8")
+            # Читается ровно то, что в файле (strip делает уже CLI, не чтение).
+            from fah_connection.durable_store import _read_event_source
+
+            self.assertEqual(_read_event_source(str(path)).strip(), raw)
+            path.write_text(filler, encoding="utf-8")
+            self.assertEqual(_read_event_source(str(path)).strip(), filler)
+            path.write_text(filler + "!", encoding="utf-8")
+            with self.assertRaises(DurableStoreError) as caught:
+                _read_event_source(str(path))
+            self.assertIn("larger than", str(caught.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_event_file_is_rejected_without_blocking(self) -> None:
+        # read() на FIFO висит навсегда: чтение обязано отказать, а не встать.
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "event.fifo"
+            os.mkfifo(fifo)
+            outcome: list[BaseException] = []
+
+            def read() -> None:
+                from fah_connection.durable_store import _read_event_source
+
+                try:
+                    _read_event_source(str(fifo))
+                except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                    outcome.append(exc)
+
+            thread = threading.Thread(target=read, daemon=True)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "_read_event_source blocked on a FIFO")
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], DurableStoreError)
+            self.assertIn("not a file", str(outcome[0]))
+
+    @unittest.skipUnless(os.path.exists("/dev/zero"), "/dev/zero is POSIX-only")
+    def test_device_event_file_is_rejected(self) -> None:
+        # /dev/zero бесконечен: без S_ISREG-гейта read() съедал бы всю память.
+        from fah_connection.durable_store import _read_event_source
+
+        with self.assertRaises(DurableStoreError) as caught:
+            _read_event_source("/dev/zero")
+        self.assertIn("not a file", str(caught.exception))
+
+    def test_valid_stdin_passes_byte_for_byte(self) -> None:
+        # Нет git-repo в temp: append упадёт уже ПОСЛЕ чтения входа (status=failed,
+        # rc 1). Важно здесь то, что JSON не отвергнут на этапе чтения входа.
+        from fah_connection.durable_store import _read_stdin_limited
+
+        raw = json.dumps({"type": "daily_digest", "title": "stdin", "id": "stdin-1"})
+        code, _, stderr, outputs = self.append_via_cli("--event", "-", stdin_text=raw)
+        self.assertEqual(code, 1)
+        self.assertIn("status=failed", outputs)
+        self.assertNotIn("larger than", stderr)
+        self.assertNotIn("event rejected", stderr)
+        # Чистая функция: содержимое stdin проходит байт-в-байт (через monkeypatch
+        # stdin на буфер с raw и чтение ограниченной функцией).
+        real_stdin = sys.stdin
+        sys.stdin = io.TextIOWrapper(io.BytesIO(raw.encode("utf-8")))
+        try:
+            self.assertEqual(_read_stdin_limited(), raw)
+        finally:
+            sys.stdin = real_stdin
+
+    def test_stdin_exact_limit_passes_and_one_over_fails(self) -> None:
+        from fah_connection.durable_store import _read_stdin_limited
+
+        prefix, suffix = '{"type": "daily_digest", "title": "', '"}'
+        filler = prefix + "f" * (MAX_EVENT_BYTES - len(prefix) - len(suffix)) + suffix
+        self.assertEqual(len(filler.encode("utf-8")), MAX_EVENT_BYTES)
+        self.assertEqual(self._read_stdin(filler), filler)
+        with self.assertRaises(DurableStoreError) as caught:
+            self._read_stdin(filler + "!")
+        self.assertIn("larger than", str(caught.exception))
+
+    @staticmethod
+    def _read_stdin(text: str) -> str:
+        from fah_connection.durable_store import _read_stdin_limited
+
+        real_stdin = sys.stdin
+        sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8")))
+        try:
+            return _read_stdin_limited()
+        finally:
+            sys.stdin = real_stdin
+
+    def test_inline_json_still_works(self) -> None:
+        from fah_connection.durable_store import _read_event_source
+
+        inline = '{"type": "daily_digest", "title": "inline"}'
+        self.assertEqual(_read_event_source(inline), inline)
+        self.assertEqual(_read_event_source(None), os.environ.get("EVENT_JSON", ""))
+
+    def test_missing_file_fails_closed_without_traceback(self) -> None:
+        code, _, stderr, outputs = self.append_via_cli("--event", "/nonexistent/event.json")
+        self.assertEqual(code, 0)
+        self.assertIn("status=invalid", outputs)
+        self.assertIn("event file not found", stderr)
+        self.assertNotIn("Traceback", stderr)
 
 
 class CommittedLedgerOnCleanRunnerTest(unittest.TestCase):
