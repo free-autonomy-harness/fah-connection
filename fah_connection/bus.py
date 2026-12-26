@@ -414,6 +414,13 @@ class EventBus:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise EventValidationError("EVENT_JSON must contain valid JSON") from exc
+        except RecursionError as exc:
+            # Глубоко вложенный JSON: сырой RecursionError — это не 500-строчный
+            # traceback, а отказ «invalid JSON» (fail-closed).
+            raise EventValidationError("EVENT_JSON is nested too deeply") from exc
+        except ValueError as exc:
+            # int-литерал > 4300 цифр кидает сырой ValueError мимо JSONDecodeError.
+            raise EventValidationError("EVENT_JSON must contain valid JSON") from exc
         if not isinstance(payload, dict):
             raise EventValidationError("EVENT_JSON must contain a JSON object")
         return self.publish(payload)
@@ -448,13 +455,25 @@ def _read_event_file(path: Path) -> bytes:
 
 
 def _read_event_source(value: str) -> str:
-    """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin)."""
+    """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin).
+
+    Probe exists()/is_file() на py3.12 кидает OSError (ENAMETOOLONG на
+    значение длиннее 255 байт, ELOOP и т.п.), а не возвращает False:
+    любая OSError на probe трактуется как «не файл» — значение уходит в
+    inline-JSON ветку или даёт «event file not found» (fail-closed,
+    одинаково на 3.12 и 3.14, без traceback).
+    """
     if value == "-":
         return sys.stdin.read()
     path = Path(value)
-    if path.exists() and not path.is_file():
+    try:
+        exists = path.exists()
+        is_file = exists and path.is_file()
+    except OSError:
+        exists, is_file = False, False
+    if exists and not is_file:
         raise EventValidationError(f"event path is not a file: {path}")
-    if path.is_file():
+    if is_file:
         raw = _read_event_file(path)
         try:
             return raw.decode("utf-8")
@@ -508,6 +527,11 @@ def main(argv: list[str] | None = None) -> int:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             print(f"event rejected: invalid JSON: {exc}", file=sys.stderr)
+            return 2
+        except (RecursionError, ValueError) as exc:
+            # Глубокая вложенность / int > 4300 цифр: сырые RecursionError и
+            # ValueError не должны давать traceback вместо отказа (fail-closed).
+            print(f"event rejected: invalid JSON: {exc.__class__.__name__}", file=sys.stderr)
             return 2
         if not isinstance(payload, dict):
             print("event rejected: event must be a JSON object", file=sys.stderr)

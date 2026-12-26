@@ -339,6 +339,90 @@ class StoreFirstTest(BusTestCase):
         self.assertEqual(set(delivered_ids), expected_ids)
 
 
+class HugeJsonTest(BusTestCase):
+    """Adversarial JSON: слишком длинные int и глубокая вложенность — отказ, не краш."""
+
+    def test_huge_integer_literal_rejected_as_invalid_json(self) -> None:
+        bus = EventBus(EventStore(self.base / "unused.jsonl"))
+        raw = '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}"
+        with self.assertRaises(bus_module.EventValidationError) as caught:
+            bus.publish_json(raw)
+        self.assertIn("valid JSON", str(caught.exception))
+
+    def test_deeply_nested_json_rejected_as_invalid_json(self) -> None:
+        bus = EventBus(EventStore(self.base / "unused.jsonl"))
+        raw = '{"a":' * 60000 + "1" + "}" * 60000
+        with self.assertRaises(bus_module.EventValidationError):
+            bus.publish_json(raw)
+
+    def test_cli_rejects_huge_integer_event_without_traceback(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        raw = '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}"
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            code = bus_module.main(
+                [
+                    "--event",
+                    raw,
+                    "--store",
+                    str(self.base / "events.jsonl"),
+                    "--registry",
+                    str(self.base / "modules.json"),
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("valid JSON", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
+class EventSourceProbeTest(BusTestCase):
+    """Probe exists()/is_file() не должен крашить CLI OSError'ом (py3.12)."""
+
+    def test_probe_oserror_is_treated_as_not_a_file(self) -> None:
+        # py3.12: pathlib глотает лишь часть errno; ENAMETOOLONG (значение
+        # >255 байт) и ELOOP пробрасываются как OSError, а не возвращают False.
+        # Любая OSError на probe обязана вести себя как «не файл»: inline JSON
+        # проходит, не-JSON даёт «event file not found», без traceback.
+        oser = OSError(36, "File name too long")
+        inline = '{"type": "daily_digest", "title": "probe"}'
+        with mock.patch.object(Path, "exists", side_effect=oser):
+            self.assertEqual(bus_module._read_event_source(inline), inline)
+        with mock.patch.object(Path, "exists", side_effect=oser):
+            with self.assertRaises(bus_module.EventValidationError) as caught:
+                bus_module._read_event_source("not-a-path-no-brace")
+        self.assertIn("event file not found", str(caught.exception))
+
+    def test_cli_huge_integer_event_survives_probe_oserror(self) -> None:
+        # Симуляция py3.12 на значении >255 байт: Path.exists() кидает
+        # OSError ENAMETOOLONG. Ожидаем тот же отказ exit 2 без traceback,
+        # что и на py3.14, где exists() ошибку глотает.
+        real_exists = Path.exists
+
+        def py312_exists(path: Path) -> bool:
+            if len(os.fsencode(str(path))) > 255:
+                raise OSError(36, "File name too long")
+            return real_exists(path)
+
+        raw = '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(Path, "exists", py312_exists), \
+                redirect_stderr(stderr), redirect_stdout(stdout):
+            code = bus_module.main(
+                [
+                    "--event",
+                    raw,
+                    "--store",
+                    str(self.base / "events.jsonl"),
+                    "--registry",
+                    str(self.base / "modules.json"),
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("valid JSON", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
 class IsolationTest(BusTestCase):
     def test_disabled_module_is_not_run_and_does_not_block_others(self) -> None:
         disabled_dir = self.module("disabled")

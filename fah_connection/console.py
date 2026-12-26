@@ -87,6 +87,9 @@ def read_stdin_event() -> dict[str, Any] | None:
         event = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError("stdin event must contain valid JSON") from exc
+    except (RecursionError, ValueError) as exc:
+        # Глубокая вложенность / int > 4300 цифр: тот же контракт «valid JSON».
+        raise ValueError("stdin event must contain valid JSON") from exc
     if not isinstance(event, dict):
         raise ValueError("stdin event must be a JSON object")
     return event

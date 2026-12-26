@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr
@@ -402,6 +403,52 @@ class EventStoreDurabilityTest(unittest.TestCase):
         with self.assertRaises(EventStoreError):
             self.store.append(self.payload)
 
+    def test_absent_store_reads_empty_without_creating_it(self) -> None:
+        self.assertEqual(self.store.read_events(), [])
+        self.assertFalse(self.path.exists())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo is POSIX-only")
+    def test_fifo_store_is_rejected_without_blocking(self) -> None:
+        # open("rb") на FIFO висит навсегда (и append тоже): чтение и запись
+        # обязаны отказать fast, как _read_registry/_read_event_file.
+        fifo = self.tempdir.name + "/events.fifo"
+        os.mkfifo(fifo)
+        outcomes: list[BaseException] = []
+
+        def call(target: "callable") -> None:  # type: ignore[valid-type]
+            try:
+                target()
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcomes.append(exc)
+
+        store = EventStore(fifo)
+        for operation in (store.read_events, lambda: store.append(self.payload)):
+            outcomes.clear()
+            thread = threading.Thread(target=call, args=(operation,), daemon=True)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), f"EventStore blocked on a FIFO: {operation}")
+            self.assertEqual(len(outcomes), 1)
+            self.assertIsInstance(outcomes[0], EventStoreError)
+            self.assertIn("not a regular file", str(outcomes[0]))
+
+    @unittest.skipUnless(os.path.exists("/dev/zero"), "/dev/zero is POSIX-only")
+    def test_device_store_is_rejected_as_non_regular(self) -> None:
+        # /dev/zero бесконечен: без S_ISREG-гейта read_events() съедает всю память.
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore("/dev/zero").read_events()
+        self.assertIn("not a regular file", str(caught.exception))
+
+    def test_directory_store_is_rejected_as_non_regular(self) -> None:
+        # Каталог вместо store: сырой IsADirectoryError недопустим.
+        directory = self.tempdir.name + "/events-dir.jsonl"
+        os.mkdir(directory)
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore(directory).read_events()
+        self.assertIn("not a regular file", str(caught.exception))
+        with self.assertRaises(EventStoreError):
+            EventStore(directory).append(self.payload)
+
 
 def _is_json_type(instance: object, expected: str) -> bool:
     if expected == "object":
@@ -493,6 +540,12 @@ class RunIdStrictnessTest(unittest.TestCase):
                     {"type": "daily_digest", "title": "daily", "run_id": value}
                 )
                 self.assertNotIn("run_id", event)
+
+    def test_large_integer_string_run_id_rejected_cleanly(self) -> None:
+        # Python 3.11+: int(строка) > 4300 цифр кидает сырой ValueError мимо
+        # EventValidationError: краш CLI вместо отказа «invalid payload».
+        with self.subTest(value="9" * 5000), self.assertRaises(EventValidationError):
+            normalize_event({"type": "daily_digest", "title": "daily", "run_id": "9" * 5000})
 
     def test_schema_encodes_the_same_rule(self) -> None:
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
