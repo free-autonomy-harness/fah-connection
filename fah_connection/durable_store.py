@@ -45,6 +45,12 @@ from .event_store import (
     EventValidationError,
     event_identity,
 )
+from .modules import (
+    ModuleRegistry,
+    RegistryValidationError,
+    default_registry_path,
+    secret_values_from_env,
+)
 
 # Автор коммитов durable store: бот GitHub Actions, не человек.
 BOT_NAME = "github-actions[bot]"
@@ -406,6 +412,24 @@ def _common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS)
 
 
+def _load_registry_quietly(path: str | os.PathLike[str]) -> ModuleRegistry | None:
+    """Реестр для имён секретов (redaction); недоступен — append всё равно идёт.
+
+    Как у шины: сбой чтения реестра не отменяет запись события, модули и
+    redaction — независимые этапы. Ошибка печатается в stderr (не тихо).
+    """
+
+    try:
+        return ModuleRegistry.load(path)
+    except (OSError, RegistryValidationError) as exc:
+        print(
+            f"event-store: registry unavailable ({exc.__class__.__name__}: {exc}) "
+            "- append continues without secret redaction",
+            file=sys.stderr,
+        )
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fah_connection.durable_store",
@@ -416,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     append = commands.add_parser("append", help="append события и durable-коммит")
     _common_arguments(append)
     append.add_argument("--store", default="data/events.jsonl")
+    append.add_argument("--registry", default=default_registry_path())
     append.add_argument(
         "--event",
         metavar="PATH|JSON|-",
@@ -452,13 +477,18 @@ def main(argv: list[str] | None = None) -> int:
             _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})
             return 0
         try:
+            # Redaction как у шины (bus.EventBus.publish): значения
+            # required_secrets вычищаются из события до записи в durable JSONL.
+            secret_values = secret_values_from_env(
+                _load_registry_quietly(args.registry)
+            )
             result = GitEventStore(
                 args.repo,
                 args.store,
                 branch=args.branch,
                 remote=args.remote,
                 attempts=args.attempts,
-            ).append(payload)
+            ).append(payload, secret_values=secret_values)
         except EventValidationError as exc:
             # Как и у существующего коннектора: невалидный payload = skip, не падение.
             print(f"event rejected: {exc}", file=sys.stderr)

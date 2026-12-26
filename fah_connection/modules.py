@@ -166,6 +166,27 @@ def default_registry_path() -> Path:
     return Path(os.environ.get("FAH_MODULES", str(DEFAULT_REGISTRY_PATH)))
 
 
+def secret_values_from_env(
+    registry: "ModuleRegistry | None", env: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    """Значения required_secrets всех записей реестра: для redaction в store.
+
+    Единый источник для шины (``bus.EventBus``) и CLI durable-store: кто бы
+    ни аппендил событие, секрет-паттерны вычищаются до записи в JSONL.
+    """
+
+    if registry is None:
+        return ()
+    environment = os.environ if env is None else env
+    values: list[str] = []
+    for entry in registry.entries:
+        for name in entry.module.required_secrets:
+            value = environment.get(name, "")
+            if value.strip():
+                values.append(value)
+    return tuple(values)
+
+
 def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:

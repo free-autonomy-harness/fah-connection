@@ -32,8 +32,15 @@ from .event_store import (
     default_store_path,
     event_identity,
     normalize_event,
+    redact_text,
 )
-from .modules import ModuleRegistry, ModuleResult, RegistryValidationError, default_registry_path
+from .modules import (
+    ModuleRegistry,
+    ModuleResult,
+    RegistryValidationError,
+    default_registry_path,
+    secret_values_from_env,
+)
 
 
 def _utcnow() -> str:
@@ -156,15 +163,7 @@ class EventBus:
     def _secret_values(registry: ModuleRegistry | None) -> tuple[str, ...]:
         """Значения required_secrets из окружения шины: для redaction в store."""
 
-        if registry is None:
-            return ()
-        values: list[str] = []
-        for entry in registry.entries:
-            for name in entry.module.required_secrets:
-                value = os.environ.get(name, "")
-                if value.strip():
-                    values.append(value)
-        return tuple(values)
+        return secret_values_from_env(registry)
 
     def publish(self, payload: Mapping[str, Any]) -> PublishResult:
         # Реестр читается до append только чтобы знать имена секретов для
@@ -198,8 +197,10 @@ class EventBus:
         else:
             # Дубликат: append.event уже прочитан из store под lock.
             stored = dict(append.event)
+            # identity (id/run_id) приходит из payload продюсера: сырым его не
+            # печатаем — секрет-паттерны вычищаются тем же хелпером, что и в store.
             print(
-                f"[bus] duplicate event {event_identity(stored)}: "
+                f"[bus] duplicate event {redact_text(str(event_identity(stored)), self._secret_values(registry))}: "
                 "delivering to modules without success",
                 file=sys.stderr,
             )

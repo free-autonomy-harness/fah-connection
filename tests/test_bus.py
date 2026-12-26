@@ -571,6 +571,25 @@ raise SystemExit(0)
         self.assertNotIn("super-secret-value", output)
         self.assertIn("***", output)
 
+    def test_duplicate_stderr_redacts_identity_from_payload(self) -> None:
+        # identity (id/run_id) приходит из payload продюсера: дубликат-строка
+        # в stderr не печатает известные секреты и типовые токены (redact_text).
+        self.module("probe", required_secrets=["FAH_TEST_SECRET"])
+        registry_path = self.registry(registry_entry("probe"))
+        payload = dict(
+            EVENT,
+            id="run-1 https://x.example/cb?token=super-secret-value",
+        )
+        self.publish(registry_path, payload)
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"FAH_TEST_SECRET": "super-secret-value"}, clear=False), \
+             redirect_stderr(stderr):
+            second = self.publish(registry_path, payload)
+        self.assertFalse(second.append.appended)
+        self.assertIn("duplicate", stderr.getvalue())
+        self.assertNotIn("super-secret-value", stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
 
 class HelloExportTest(BusTestCase):
     def test_hello_export_receives_event_and_writes_export_file(self) -> None:
