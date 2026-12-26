@@ -455,6 +455,29 @@ class StdinEventSourceTest(BusTestCase):
         exit_stack.enter_context(mock.patch.object(sys, "stdin", stdin))
         return exit_stack
 
+    def with_stdin_pipe(self, data: bytes):
+        """sys.stdin над РЕАЛЬНЫМ os.pipe(): feeder пишет data и закрывает write-конец.
+
+        В отличие от BytesIO, unbounded read() на живом пайпе материализует
+        весь поток в памяти (~33 MB tracked при 32 MB входе), поэтому
+        tracemalloc-оракул ловит мутант binary.read(MAX+1) -> binary.read().
+        """
+        read_fd, write_fd = os.pipe()
+        stdin = io.TextIOWrapper(os.fdopen(read_fd, "rb"), encoding="utf-8")
+        exit_stack = contextlib.ExitStack()
+        exit_stack.enter_context(mock.patch.object(sys, "stdin", stdin))
+        exit_stack.callback(stdin.close)
+
+        def feed() -> None:
+            try:
+                os.write(write_fd, data)
+            finally:
+                os.close(write_fd)
+
+        feeder = threading.Thread(target=feed)
+        feeder.start()
+        return exit_stack, feeder
+
     def test_valid_stdin_event_passes_verbatim(self) -> None:
         self.module("probe")
         registry_path = self.registry(registry_entry("probe"))
@@ -511,20 +534,33 @@ class StdinEventSourceTest(BusTestCase):
     def test_oversized_stdin_rejection_does_not_buffer_whole_stream(self) -> None:
         # Память ограничена лимитом+1, а не размером пайпа: 32 МБ на входе
         # не должны оказаться в памяти целиком (как у файла события).
+        # BytesIO-версия была vacuous: unbounded BytesIO.read() — zero-copy,
+        # tracemalloc видел peak≈0 и мутант binary.read(MAX+1) -> binary.read()
+        # переживал тест. Реальный os.pipe() материализует unbounded read()
+        # (~33 MB tracked), поэтому оракул ловит мутанта.
         import tracemalloc
 
-        payload = b'{"type": "daily_digest", "source": "daily", "pad": "'
-        blob = payload + b"z" * (32 * 1024 * 1024) + b'"}'
+        blob = b'{"type": "daily_digest", "source": "daily", "pad": "' \
+            + b"z" * (32 * 1024 * 1024) + b'"}'
+        self.publish(self.registry(registry_entry("probe")))
         tracemalloc.start()
         try:
-            stdin = io.TextIOWrapper(io.BytesIO(blob), encoding="utf-8")
-            with mock.patch.object(sys, "stdin", stdin):
-                code, _, stderr = self.cli(["-"])
+            exit_stack, feeder = self.with_stdin_pipe(blob)
+            try:
+                with exit_stack:
+                    code, _, stderr = self.cli(["-"])
+            finally:
+                feeder.join(timeout=10)
+                self.assertFalse(feeder.is_alive())
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
         self.assertEqual(code, 2)
         self.assertIn("larger than", stderr)
+        # Bounded-код останавливается на MAX+1 байте (~1 MB tracked).
+        # На живом пайпе unbounded read() мутанта материализовал бы весь
+        # 33 MB поток и упал бы в этот ассерт (BytesIO такой мутант
+        # переживала: zero-copy read() не трекался tracemalloc'ом).
         self.assertLess(peak, 8 * 1024 * 1024)
 
     def test_stdin_event_at_exact_limit_passes_and_one_over_fails(self) -> None:
