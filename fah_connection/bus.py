@@ -455,6 +455,39 @@ def _read_event_file(path: Path) -> bytes:
     return raw
 
 
+def _read_event_stdin() -> str:
+    """Прочитать событие со stdin с тем же лимитом, что у файла события.
+
+    Безлимитный sys.stdin.read() позволял исчерпать память одним пайпом:
+    чтение ограничено MAX_EVENT_FILE_BYTES + 1 байтом, превышение —
+    fail-closed отказ с фиксированным сообщением без эха содержимого.
+    Валидное событие в пределах лимита возвращается байт-в-байт прежнему
+    поведению; stdin как JSON-источник — UTF-8 (RFC 8259), как у файла
+    события. Текстовый стрим без .buffer (подмена sys.stdin в тестах)
+    читается в текстовом режиме с тем же лимитом.
+    """
+
+    def too_large() -> EventValidationError:
+        return EventValidationError(
+            f"event on stdin is larger than {MAX_EVENT_FILE_BYTES} bytes"
+        )
+
+    binary = getattr(sys.stdin, "buffer", None)
+    if binary is None:
+        text = sys.stdin.read(MAX_EVENT_FILE_BYTES + 1)
+        if len(text) > MAX_EVENT_FILE_BYTES:
+            raise too_large()
+        return text
+    raw = binary.read(MAX_EVENT_FILE_BYTES + 1)
+    if len(raw) > MAX_EVENT_FILE_BYTES:
+        raise too_large()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Без эха содержимого: str(UnicodeDecodeError) включает байты.
+        raise EventValidationError("event on stdin is not UTF-8") from None
+
+
 def _read_event_source(value: str) -> str:
     """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin).
 
@@ -465,7 +498,7 @@ def _read_event_source(value: str) -> str:
     одинаково на 3.12 и 3.14, без traceback).
     """
     if value == "-":
-        return sys.stdin.read()
+        return _read_event_stdin()
     path = Path(value)
     try:
         exists = path.exists()
