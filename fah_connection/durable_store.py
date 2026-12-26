@@ -442,6 +442,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"event rejected: invalid JSON: {exc}", file=sys.stderr)
             _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})
             return 0
+        except (RecursionError, ValueError) as exc:
+            # Глубокая вложенность / int > 4300 цифр: invalid = skip, не падение.
+            print(f"event rejected: invalid JSON: {exc.__class__.__name__}", file=sys.stderr)
+            _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})
+            return 0
         if not isinstance(payload, dict):
             print("event rejected: event must be a JSON object", file=sys.stderr)
             _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})

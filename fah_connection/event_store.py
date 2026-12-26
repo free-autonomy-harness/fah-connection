@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -123,7 +124,12 @@ def _positive_integer(payload: Mapping[str, Any], field: str) -> str | None:
             return None
         if not _DECIMAL_INTEGER.fullmatch(text):
             raise EventValidationError(f"{field} must be a positive integer")
-        number = int(text)
+        try:
+            number = int(text)
+        except ValueError as exc:
+            # Слишком длинная десятичная строка: int() кидает сырой ValueError
+            # (лимит 4300 цифр) мимо EventValidationError — fail-closed.
+            raise EventValidationError(f"{field} must be a positive integer") from exc
     else:
         raise EventValidationError(f"{field} must be a positive integer")
     if number <= 0:
@@ -359,6 +365,37 @@ def _quarantine(path: Path, tail: bytes) -> Path:
     return quarantine
 
 
+def _open_store_file(path: Path, *, create: bool = False, writable: bool = False) -> int:
+    """Открыть store как обычный файл, не доверяя его типу (fail-closed).
+
+    O_NONBLOCK: открытие FIFO не виснет навсегда; fstat до чтения: FIFO/
+    устройство (/dev/zero бесконечен и съедает память при чтении)/каталог
+    отвергаются, как и в manifest/modules/bus-читателях. Один дескриптор на
+    всю операцию: второй flock того же файла в этом же процессе упал бы в
+    self-deadlock (flock конфликтует между открытиями-описаниями).
+    """
+    flags = os.O_NONBLOCK
+    if writable:
+        flags |= os.O_RDWR
+    else:
+        flags |= os.O_RDONLY
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError as exc:
+        raise EventStoreError(f"{path}: cannot open event store: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise EventStoreError(
+                f"{path}: event store is not a regular file (fail-closed)"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 class EventStore:
     """JSONL-хранилище: читатели под LOCK_SH, append под LOCK_EX."""
 
@@ -368,13 +405,18 @@ class EventStore:
     def read_events(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        with self.path.open("rb") as handle:
+        fd = _open_store_file(self.path)
+        try:
             # Читатель не должен видеть недописанную строку живого append.
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            fcntl.flock(fd, fcntl.LOCK_SH)
             try:
-                raw = handle.read()
+                raw = b""
+                while chunk := os.read(fd, 1024 * 1024):
+                    raw += chunk
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
         return _parse_lines(raw.split(b"\n"), self.path)
 
     def append(
@@ -399,19 +441,24 @@ class EventStore:
         encoded = (
             json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
         )
-        with self.path.open("a+b") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if file_existed:
+            fd = _open_store_file(self.path, writable=True)
+        else:
+            fd = _open_store_file(self.path, create=True, writable=True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                handle.seek(0)
-                raw = handle.read()
+                raw = b""
+                while chunk := os.read(fd, 1024 * 1024):
+                    raw += chunk
                 events, valid_bytes = _parse_prefix(raw, self.path)
                 if valid_bytes < len(raw):
                     # Хвост после сбоя писателя: карантин + truncate до последней
                     # валидной строки, чтобы следующая запись не склеилась с мусором.
                     tail = raw[valid_bytes:]
                     quarantine = _quarantine(self.path, tail)
-                    handle.truncate(valid_bytes)
-                    os.fsync(handle.fileno())
+                    os.ftruncate(fd, valid_bytes)
+                    os.fsync(fd)
                     print(
                         f"[event-store] partial last line in {self.path}: "
                         f"{len(tail)} bytes quarantined to {quarantine}",
@@ -421,16 +468,17 @@ class EventStore:
                 for existing in events:
                     if _same_event(event, existing):
                         return AppendResult(existing, False)
-                handle.seek(0, os.SEEK_END)
                 if raw and not raw.endswith(b"\n"):
                     # Последняя строка валидна, но без разделителя: дописать его,
                     # иначе новая запись склеится с ней в одну строку.
-                    handle.write(b"\n")
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
+                    os.write(fd, b"\n")
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, encoded)
+                os.fsync(fd)
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
         if not file_existed:
             _fsync_directory(directory)
         if not directory_existed:

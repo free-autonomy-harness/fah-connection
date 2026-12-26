@@ -339,6 +339,42 @@ class StoreFirstTest(BusTestCase):
         self.assertEqual(set(delivered_ids), expected_ids)
 
 
+class HugeJsonTest(BusTestCase):
+    """Adversarial JSON: слишком длинные int и глубокая вложенность — отказ, не краш."""
+
+    def test_huge_integer_literal_rejected_as_invalid_json(self) -> None:
+        bus = EventBus(EventStore(self.base / "unused.jsonl"))
+        raw = '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}"
+        with self.assertRaises(bus_module.EventValidationError) as caught:
+            bus.publish_json(raw)
+        self.assertIn("valid JSON", str(caught.exception))
+
+    def test_deeply_nested_json_rejected_as_invalid_json(self) -> None:
+        bus = EventBus(EventStore(self.base / "unused.jsonl"))
+        raw = '{"a":' * 60000 + "1" + "}" * 60000
+        with self.assertRaises(bus_module.EventValidationError):
+            bus.publish_json(raw)
+
+    def test_cli_rejects_huge_integer_event_without_traceback(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        raw = '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}"
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            code = bus_module.main(
+                [
+                    "--event",
+                    raw,
+                    "--store",
+                    str(self.base / "events.jsonl"),
+                    "--registry",
+                    str(self.base / "modules.json"),
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("valid JSON", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
 class IsolationTest(BusTestCase):
     def test_disabled_module_is_not_run_and_does_not_block_others(self) -> None:
         disabled_dir = self.module("disabled")

@@ -414,6 +414,13 @@ class EventBus:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise EventValidationError("EVENT_JSON must contain valid JSON") from exc
+        except RecursionError as exc:
+            # Глубоко вложенный JSON: сырой RecursionError — это не 500-строчный
+            # traceback, а отказ «invalid JSON» (fail-closed).
+            raise EventValidationError("EVENT_JSON is nested too deeply") from exc
+        except ValueError as exc:
+            # int-литерал > 4300 цифр кидает сырой ValueError мимо JSONDecodeError.
+            raise EventValidationError("EVENT_JSON must contain valid JSON") from exc
         if not isinstance(payload, dict):
             raise EventValidationError("EVENT_JSON must contain a JSON object")
         return self.publish(payload)
@@ -508,6 +515,11 @@ def main(argv: list[str] | None = None) -> int:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             print(f"event rejected: invalid JSON: {exc}", file=sys.stderr)
+            return 2
+        except (RecursionError, ValueError) as exc:
+            # Глубокая вложенность / int > 4300 цифр: сырые RecursionError и
+            # ValueError не должны давать traceback вместо отказа (fail-closed).
+            print(f"event rejected: invalid JSON: {exc.__class__.__name__}", file=sys.stderr)
             return 2
         if not isinstance(payload, dict):
             print("event rejected: event must be a JSON object", file=sys.stderr)
