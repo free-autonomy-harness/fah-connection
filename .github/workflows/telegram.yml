@@ -3,7 +3,16 @@ name: integrations / telegram
 # repository_dispatch. Падение коннектора не влияет на цикл харнеса (fail-soft).
 # P8.1-followup (fah-core#299): durable event-store варианта A — contents:write
 # и commit-шаг в этом же репозитории, без внешних сервисов. Порядок A2:
-# commit события -> доставка модулям -> commit delivery-ledger.
+# commit события -> доставка модулей -> commit delivery-ledger.
+# P1-followup (2026-12-26): durable-коммиты (store и ledger) идут в отдельную
+# незащищённую ветку event-store. main защищён (GH006 «Changes must be made
+# through a pull request»): push бота в main всегда отклонялся, события с
+# 2026-12-24 не попадали в durable store. Bypass branch protection не
+# используется, settings защиты main не меняются.
+# P2-followup (2026-12-26): payload передаётся через временный файл, а не
+# через env EVENT_JSON в шагах store/send: GHA печатает env-дамп шага в лог,
+# и произвольный текст payload'а (title/detail/url продюсера) попадал в лог
+# целиком. env EVENT_JSON остаётся только в шаге записи файла.
 
 on:
   repository_dispatch:
@@ -20,6 +29,11 @@ concurrency:
   group: integrations-telegram-event-store
   cancel-in-progress: false
 
+env:
+  # Незащищённая ветка durable event-store (append и commit-ledger).
+  # Её нельзя защищать: push бота в защищённую ветку отклоняется (GH006).
+  EVENT_STORE_BRANCH: event-store
+
 jobs:
   store:
     name: durable event-store (append + commit)
@@ -32,20 +46,46 @@ jobs:
       status: ${{ steps.persist.outputs.status }}
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure event-store branch exists (first-run bootstrap)
+        # Первый dispatch после появления workflow: ветки ещё нет — создать её
+        # от текущего HEAD (main), иначе fetch/reset в durable_store упадёт.
+        # Гонка двух одновременных bootstrap-push самовосстанавливается: при
+        # не-fast-forward вторая попытка падает, следующий dispatch пройдёт.
+        run: |
+          if ! git ls-remote --exit-code --heads origin "$EVENT_STORE_BRANCH" >/dev/null; then
+            git push --quiet origin "HEAD:$EVENT_STORE_BRANCH"
+          fi
+      - name: Write event payload to temp file
+        # Единственный шаг с EVENT_JSON в env: дамп по-прежнему виден в логе,
+        # но payload здесь не интерполируется в shell (никаких heredoc/${{ }}
+        # в run) — только подстановка переменной в аргумент printf. Файл — вне
+        # worktree: иначе append отвергнет изменение вне allowlist-коммита.
+        env:
+          EVENT_JSON: ${{ toJson(github.event.client_payload) }}
+        run: printf '%s' "$EVENT_JSON" > "$RUNNER_TEMP/event.json"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Append event and commit durable store
         id: persist
         env:
-          EVENT_JSON: ${{ toJson(github.event.client_payload) }}
-          GIT_BRANCH: ${{ github.ref_name }}
+          EVENT_FILE: ${{ runner.temp }}/event.json
         run: |
           python3 -m fah_connection.durable_store append \
             --repo . \
             --store data/events.jsonl \
-            --branch "$GIT_BRANCH" \
+            --branch "$EVENT_STORE_BRANCH" \
+            --event "$EVENT_FILE" \
             --attempts 5
+      - name: Stage event payload for delivery
+        run: cp "$RUNNER_TEMP/event.json" event-payload.json
+      - name: Upload event payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: event-payload
+          path: event-payload.json
+          if-no-files-found: error
+          retention-days: 1
 
   send:
     name: deliver event to modules
@@ -65,12 +105,21 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Restore event payload
+        uses: actions/download-artifact@v4
+        with:
+          name: event-payload
+          path: .
       - name: Send event to subscribers
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          EVENT_JSON: ${{ toJson(github.event.client_payload) }}
-        run: python3 connectors/telegram/send.py
+          EVENT_FILE: event-payload.json
+        # EVENT_JSON экспортируется в рантайме и в env-дамп GHA не попадает;
+        # payload не интерполируется в shell — только подстановка переменной.
+        run: |
+          export EVENT_JSON="$(cat "$EVENT_FILE")"
+          python3 connectors/telegram/send.py
       - name: Upload delivery ledger
         if: always()
         uses: actions/upload-artifact@v4
@@ -106,11 +155,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Commit delivery ledger
-        env:
-          GIT_BRANCH: ${{ github.ref_name }}
         run: |
           python3 -m fah_connection.durable_store commit-ledger \
             --repo . \
             --ledger data/events.jsonl.delivery \
-            --branch "$GIT_BRANCH" \
+            --branch "$EVENT_STORE_BRANCH" \
             --attempts 5
