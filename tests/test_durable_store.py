@@ -647,6 +647,86 @@ class BoundedEventReadTest(unittest.TestCase):
         finally:
             sys.stdin = real_stdin
 
+    def test_stdin_open_write_end_returns_after_bounded_read(self) -> None:
+        # Мутант-гейт read(MAX+1) → read(): на конечном входе (BytesIO) безлимитное
+        # read() неотличимо — len(raw) > MAX всё равно даёт отказ. На потоке с
+        # ОТКРЫТЫМ write-end реальный код обязан вернуться, прочитав ≤ MAX+1 байт;
+        # мутант же вечно блокируется в read() в ожидании EOF, которого писатель
+        # не создаёт (OOC на реальном stdin / OOM).
+        from fah_connection.durable_store import _read_stdin_limited
+
+        read_fd, write_fd = os.pipe()
+        stopped = threading.Event()
+        sizes: list[int] = []
+        outcome: list[BaseException] = []
+
+        def feed() -> None:
+            # Пишет больше лимита и ЖДЁТ: write-end НЕ закрывается, stdin «бесконечен».
+            try:
+                total = MAX_EVENT_BYTES + 4096
+                sent = 0
+                while sent < total:
+                    sent += os.write(write_fd, b"x" * min(65536, total - sent))
+            except OSError:
+                pass  # читатель закрыл свой конец: писать больше некуда
+            finally:
+                stopped.wait(10)
+
+        class ReadSpy:
+            """Обёртка buffer: фиксирует каждый ЗАПРОШЕННЫЙ размер read()."""
+
+            def __init__(self, inner: io.BufferedIOBase) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1, /) -> bytes:
+                sizes.append(size)
+                return self._inner.read(size)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        def bounded() -> None:
+            try:
+                _read_stdin_limited()
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любой исход
+                outcome.append(exc)
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        reader = threading.Thread(target=bounded, daemon=True)
+        real_stdin = sys.stdin
+        wrapper: io.TextIOWrapper | None = None
+        try:
+            feeder.start()
+            wrapper = io.TextIOWrapper(
+                ReadSpy(io.BufferedReader(io.FileIO(read_fd, closefd=False))),
+                encoding="utf-8",
+            )
+            sys.stdin = wrapper
+            reader.start()
+            reader.join(5)
+            self.assertFalse(
+                reader.is_alive(),
+                "_read_stdin_limited blocked on stdin with an open write-end",
+            )
+            self.assertEqual(len(outcome), 1)
+            # Вход длиннее лимита: ограниченное чтение вернулось и отказало…
+            self.assertIsInstance(outcome[0], DurableStoreError)
+            self.assertIn("larger than", str(outcome[0]))
+            # …запросив не больше лимита: каждая заявка read() ≤ MAX+1
+            # (мутант read() без размера даёт size=-1 и вечно ждёт EOF).
+            self.assertTrue(sizes)
+            self.assertLessEqual(max(sizes), MAX_EVENT_BYTES + 1)
+            self.assertGreater(max(sizes), 0)
+        finally:
+            stopped.set()
+            sys.stdin = real_stdin
+            try:
+                reader.join(0.5)
+            finally:
+                os.close(read_fd)
+                os.close(write_fd)
+            feeder.join(1)
+
     def test_inline_json_still_works(self) -> None:
         from fah_connection.durable_store import _read_event_source
 
