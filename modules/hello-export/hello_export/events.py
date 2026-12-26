@@ -14,6 +14,14 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
+# При direct-запуске скриптом (не через шину) корень шины отсутствует в path.
+# hello_export/events.py -> parents[1]=hello-export, parents[3]=корень репо.
+_BUS_ROOT = Path(__file__).resolve().parents[3]
+if _BUS_ROOT.is_dir() and str(_BUS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BUS_ROOT))
+
+from fah_connection.stdio import read_event_stdin  # noqa: E402
+
 OUT_ENV = "FAH_HELLO_EXPORT_OUT"
 DEFAULT_OUT = Path("data") / "hello-export.jsonl"
 EXIT_SKIPPED = 3
@@ -51,9 +59,7 @@ def healthcheck() -> bool:
 
 
 def read_event(stream: Any) -> dict[str, Any] | None:
-    if stream is None or stream.isatty():
-        return None
-    raw = stream.read().strip()
+    raw = read_event_stdin(stream)
     if not raw:
         return None
     event = json.loads(raw)
