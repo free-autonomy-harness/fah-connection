@@ -455,13 +455,25 @@ def _read_event_file(path: Path) -> bytes:
 
 
 def _read_event_source(value: str) -> str:
-    """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin)."""
+    """--event: путь к JSON-файлу, inline JSON-объект или '-' (stdin).
+
+    Probe exists()/is_file() на py3.12 кидает OSError (ENAMETOOLONG на
+    значение длиннее 255 байт, ELOOP и т.п.), а не возвращает False:
+    любая OSError на probe трактуется как «не файл» — значение уходит в
+    inline-JSON ветку или даёт «event file not found» (fail-closed,
+    одинаково на 3.12 и 3.14, без traceback).
+    """
     if value == "-":
         return sys.stdin.read()
     path = Path(value)
-    if path.exists() and not path.is_file():
+    try:
+        exists = path.exists()
+        is_file = exists and path.is_file()
+    except OSError:
+        exists, is_file = False, False
+    if exists and not is_file:
         raise EventValidationError(f"event path is not a file: {path}")
-    if path.is_file():
+    if is_file:
         raw = _read_event_file(path)
         try:
             return raw.decode("utf-8")
