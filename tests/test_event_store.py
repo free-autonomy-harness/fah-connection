@@ -353,6 +353,81 @@ class EventStoreDurabilityTest(unittest.TestCase):
         self.assertEqual(quarantine.read_text(encoding="utf-8"), partial + "\n")
         self.assertIn("partial last line", stderr.getvalue())
 
+    def test_quarantine_failure_does_not_abort_append(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch.object(
+            Path, "open", side_effect=OSError("quarantine denied")
+        ) as open_mock, redirect_stderr(stderr):
+            # Сбой только на файле карантина; сам store идёт через os.open.
+            result = self.store.append(self.payload)
+        open_mock.assert_called_once()
+        self.assertTrue(result.appended)
+        self.assertEqual(
+            [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
+        )
+        self.assertFalse(Path(str(self.path) + ".quarantine").exists())
+        self.assertIn("partial last line", stderr.getvalue())
+        self.assertIn("quarantine unavailable", stderr.getvalue())
+
+    def test_quarantine_write_failure_does_not_abort_append(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        stderr = io.StringIO()
+        real_open = Path.open
+
+        class FailingHandle:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._handle.close()
+                return False
+
+            def write(self, data):
+                raise OSError("disk full")
+
+        def fake_open(target, *args, **kwargs):
+            if str(target).endswith(".quarantine"):
+                return FailingHandle(real_open(target, *args, **kwargs))
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", fake_open), redirect_stderr(stderr):
+            result = self.store.append(self.payload)
+        self.assertTrue(result.appended)
+        self.assertEqual(
+            [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
+        )
+        self.assertIn("partial last line", stderr.getvalue())
+        self.assertIn("quarantine unavailable", stderr.getvalue())
+
+    def test_quarantine_success_path_is_byte_identical(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self.store.append(self.payload)
+        self.assertTrue(result.appended)
+        quarantine = Path(str(self.path) + ".quarantine")
+        self.assertEqual(quarantine.read_bytes(), (partial + "\n").encode("utf-8"))
+        self.assertIn("quarantined to", stderr.getvalue())
+        # Успешный append: ровно две валидные строки, без следов хвоста.
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            [json.loads(line)["id"] for line in lines], ["kept-1", "event-1"]
+        )
+
     def test_complete_last_line_without_newline_gets_separator(self) -> None:
         self.path.parent.mkdir(parents=True)
         kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})

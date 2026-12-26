@@ -352,16 +352,24 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _quarantine(path: Path, tail: bytes) -> Path:
-    """Сохранить повреждённый хвост рядом со store, чтобы данные не пропали."""
+def _quarantine(path: Path, tail: bytes) -> Path | None:
+    """Сохранить повреждённый хвост рядом со store, чтобы данные не пропали.
+
+    Ошибка карантина не отменяет recovery и append (тот же контракт, что у
+    ``bus._quarantine_ledger``): сбой возвращает ``None``, вызывающий пишет
+    предупреждение в stderr, а store всё равно чинится и дописывает событие.
+    """
 
     quarantine = Path(str(path) + ".quarantine")
-    with quarantine.open("ab") as handle:
-        handle.write(tail)
-        if not tail.endswith(b"\n"):
-            handle.write(b"\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    try:
+        with quarantine.open("ab") as handle:
+            handle.write(tail)
+            if not tail.endswith(b"\n"):
+                handle.write(b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        return None
     return quarantine
 
 
@@ -459,9 +467,14 @@ class EventStore:
                     quarantine = _quarantine(self.path, tail)
                     os.ftruncate(fd, valid_bytes)
                     os.fsync(fd)
+                    location = (
+                        f"quarantined to {quarantine}"
+                        if quarantine is not None
+                        else "quarantine unavailable, tail dropped"
+                    )
                     print(
                         f"[event-store] partial last line in {self.path}: "
-                        f"{len(tail)} bytes quarantined to {quarantine}",
+                        f"{len(tail)} bytes {location}",
                         file=sys.stderr,
                     )
                     raw = raw[:valid_bytes]
