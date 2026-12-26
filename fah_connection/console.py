@@ -29,6 +29,15 @@ from fah_connection.modules import (
 
 EXIT_SKIPPED = 3
 
+# Одно событие шины - JSON-объект на несколько килобайт; лимит совпадает по
+# значению с MAX_EVENT_FILE_BYTES ядра (bus.py) и DEFAULT_STDIN_LIMIT
+# (stdio.py), но дублируется константой: чужие зоны в этом PR не трогаются.
+MAX_STDIN_EVENT_BYTES = 1024 * 1024
+
+
+class StdinEventTooLarge(ValueError):
+    """Stdin превышает лимит размера - отказ до парсинга (fail-closed)."""
+
 
 def render_event(event: Mapping[str, Any]) -> str:
     kind = str(event.get("type") or "event")
@@ -74,13 +83,27 @@ def registry_view(registry: ModuleRegistry) -> list[dict[str, Any]]:
     return view
 
 
-def read_stdin_event() -> dict[str, Any] | None:
-    """Событие от шины (JSON в stdin); в терминале/пустом stdin — None."""
+def read_stdin_event(limit: int = MAX_STDIN_EVENT_BYTES) -> dict[str, Any] | None:
+    """Событие от шины (JSON в stdin) с лимитом размера; пустой stdin — None.
+
+    Чтение ограничено limit+1 символом (текстовый слой, как в прежнем коде):
+    память ограничена лимитом, даже если поток ещё растёт. Превышение лимита —
+    StdinEventTooLarge с фиксированным сообщением, без дочитывания остатка
+    и без эха содержимого (fail-closed; эталон: bus._read_event_file,
+    stdio.read_event_stdin).
+    """
 
     stream = sys.stdin
     if stream is None or stream.isatty():
         return None
-    raw = stream.read().strip()
+    if limit <= 0:
+        raise StdinEventTooLarge(f"stdin event limit must be positive, got {limit}")
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise StdinEventTooLarge(
+            f"stdin event exceeds {limit} characters - rejected (fail-closed)"
+        )
+    raw = raw.strip()
     if not raw:
         return None
     try:
