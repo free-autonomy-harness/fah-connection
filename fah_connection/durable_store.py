@@ -306,6 +306,9 @@ class GitLedger:
             return {}
         records: dict[str, bytes] = {}
         for path in sorted(directory.glob("*.json")):
+            # Fail-closed до любых побочных действий (unlink/read): чужое имя
+            # нельзя ни прочитать, ни «прибрать» как пустой bus-файл.
+            _validate_ledger_name(path.name)
             if not path.is_file():
                 continue
             if path.stat().st_size == 0:
@@ -313,7 +316,7 @@ class GitLedger:
                 # нет, и в allowlist коммита он попасть не должен.
                 path.unlink()
                 continue
-            records[_validate_ledger_name(path.name)] = path.read_bytes()
+            records[path.name] = path.read_bytes()
         return records
 
     def commit(self) -> LedgerCommitResult:

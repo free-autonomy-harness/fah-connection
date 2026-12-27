@@ -975,6 +975,81 @@ class DurableHygieneTest(unittest.TestCase):
         self.assertIn("invalid delivery ledger name", str(caught.exception))
         self.assertEqual(origin.sha(), head)
 
+    def test_ledger_invalid_name_even_empty_is_fail_closed_not_unlinked(self) -> None:
+        # Пустой файл с чужим именем раньше удалялся до валидации (unlink до
+        # _validate_ledger_name) и коммит молча становился noop. Теперь имя
+        # проверяется первым: DurableStoreError, файл на месте, origin не тронут.
+        from fah_connection.durable_store import _validate_ledger_name
+
+        for name in (
+            "x..y.json",
+            "short.json",
+            "A" * 64 + ".json",
+            "a" * 63 + ".json",
+            "a" * 65 + ".json",
+            "a b.json",
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(DurableStoreError) as caught:
+                    _validate_ledger_name(name)
+                self.assertIn(
+                    "invalid delivery ledger name", str(caught.exception)
+                )
+        self.assertEqual(_validate_ledger_name(self.VALID_NAME), self.VALID_NAME)
+
+        origin = GitOrigin(self)
+        clone = origin.clone()
+        head = origin.sha()
+        ledger_dir = clone / self.LEDGER
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        # Имена, попадающие в glob("*.json"), но не проходящие ^[0-9a-f]{64}\.json$.
+        invalid = [
+            "x..y.json",
+            "short.json",
+            "A" * 64 + ".json",
+            "a" * 63 + ".json",
+            "a" * 65 + ".json",
+            "a b.json",
+        ]
+        for name in invalid:
+            with self.subTest(name=name):
+                target = ledger_dir / name
+                target.write_bytes(b"")
+                with self.assertRaises(DurableStoreError) as caught:
+                    GitLedger(
+                        clone,
+                        self.LEDGER,
+                        branch="main",
+                        attempts=2,
+                        sleep=lambda _seconds: None,
+                    ).commit()
+                self.assertIn(
+                    "invalid delivery ledger name", str(caught.exception)
+                )
+                self.assertTrue(
+                    target.exists(),
+                    f"invalid empty ledger {name!r} must not be unlinked",
+                )
+                target.unlink()
+        self.assertEqual(origin.sha(), head)
+
+    def test_ledger_valid_name_empty_still_cleaned_and_nonempty_passes(self) -> None:
+        origin = GitOrigin(self)
+        clone = origin.clone()
+        ledger_dir = clone / self.LEDGER
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        empty = ledger_dir / self.VALID_NAME
+        empty.write_bytes(b"")
+        record = GitLedger(
+            clone, self.LEDGER, branch="main", sleep=lambda _seconds: None
+        )
+        self.assertEqual(record._local_records(), {})
+        self.assertFalse(empty.exists(), "valid empty bus ledger must be cleaned")
+        empty.write_bytes(self._incoming())
+        local = record._local_records()
+        self.assertEqual(list(local), [self.VALID_NAME])
+        self.assertEqual(local[self.VALID_NAME], self._incoming())
+
     def test_ledger_valid_remote_name_is_read_and_merged(self) -> None:
         origin = GitOrigin(self)
         remote = origin.clone()
