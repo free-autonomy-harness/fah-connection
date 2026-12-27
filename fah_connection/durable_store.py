@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -57,6 +58,9 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 DEFAULT_ATTEMPTS = 5
 RETRY_BACKOFF_SECONDS = 2.0
+# Лимит чтения события (stdin '-' и --event файл): как MAX_EVENT_FILE_BYTES в
+# bus-эталоне; читается limit+1 байт, превышение — отказ без буферизации хвоста.
+MAX_EVENT_BYTES = 1024 * 1024
 # Git может вывести remote URL с credentials: userinfo вырезается из логов/ошибок.
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]+@")
 
@@ -381,15 +385,86 @@ def merge_ledger(current: bytes | None, incoming: bytes, name: str) -> bytes:
     ).encode("utf-8")
 
 
+def _read_stdin_limited() -> str:
+    """Прочитать stdin с лимитом: 2MiB на входе не превращаются в 2MiB в памяти.
+
+    Читается не больше MAX_EVENT_BYTES + 1 байт; превышение — отказ с
+    фиксированным сообщением без эха содержимого входа.
+    """
+
+    raw = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
+    if len(raw) > MAX_EVENT_BYTES:
+        raise DurableStoreError(
+            f"event input on stdin is larger than {MAX_EVENT_BYTES} bytes"
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DurableStoreError(
+            f"event input on stdin is not UTF-8: {exc.__class__.__name__}"
+        ) from exc
+
+
+def _read_event_file_limited(path: Path) -> str:
+    """Файл события: O_NONBLOCK + fstat + S_ISREG + лимит (как bus-эталон).
+
+    O_NONBLOCK: открытие FIFO не виснет; fstat: FIFO/устройство (/dev/zero)/
+    каталог отвергаются до чтения; read(limit+1): память ограничена лимитом,
+    даже если файл вырос после проверки.
+    """
+
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise DurableStoreError(f"cannot read event file {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise DurableStoreError(f"event path is not a file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_EVENT_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_EVENT_BYTES:
+        raise DurableStoreError(
+            f"event file {path} is larger than {MAX_EVENT_BYTES} bytes"
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DurableStoreError(
+            f"event file {path} is not UTF-8: {exc.__class__.__name__}"
+        ) from exc
+
+
 def _read_event_source(value: str | None) -> str:
+    """--event: путь к JSON-файлу, '-' (stdin) или inline JSON; иначе EVENT_JSON.
+
+    Probe is_file() может кинуть OSError (ENAMETOOLONG/ELOOP): любая OSError
+    трактуется как «не файл» — значение уходит в inline-JSON ветку или даёт
+    «event file not found» (fail-closed, без traceback).
+    """
+
     if value is None:
         return os.environ.get("EVENT_JSON", "")
     if value == "-":
-        return sys.stdin.read()
+        return _read_stdin_limited()
     path = Path(value)
-    if path.is_file():
-        return path.read_text(encoding="utf-8")
-    return value
+    try:
+        exists = path.exists()
+        is_file = exists and path.is_file()
+    except OSError:
+        # py3.12: probe кидает OSError (ENAMETOOLONG/ELOOP), а не возвращает False.
+        exists, is_file = False, False
+    if exists and not is_file:
+        raise DurableStoreError(f"event path is not a file: {path}")
+    if is_file:
+        return _read_event_file_limited(path)
+    if value.lstrip().startswith("{"):
+        return value
+    raise DurableStoreError(f"event file not found: {value}")
 
 
 def _emit_outputs(values: Mapping[str, Any]) -> None:
@@ -456,7 +531,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "append":
-        raw = _read_event_source(args.event).strip()
+        try:
+            raw = _read_event_source(args.event).strip()
+        except DurableStoreError as exc:
+            # Ограниченное чтение входа: отказ без эха содержимого, как invalid.
+            print(f"event rejected: {exc}", file=sys.stderr)
+            _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})
+            return 0
         if not raw:
             print("event-store: empty event payload - nothing to do", file=sys.stderr)
             _emit_outputs({"status": "invalid", "attempts": 0, "sha": ""})
