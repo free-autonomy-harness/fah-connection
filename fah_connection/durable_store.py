@@ -63,10 +63,21 @@ RETRY_BACKOFF_SECONDS = 2.0
 MAX_EVENT_BYTES = 1024 * 1024
 # Git может вывести remote URL с credentials: userinfo вырезается из логов/ошибок.
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]+@")
+# Имя записи delivery-ledger: ровно sha256(identity) + .json, как пишет bus.
+# Только hex-символы и один слэш-безопасный сегмент: path traversal невозможен.
+_LEDGER_NAME = re.compile(r"^[0-9a-f]{64}\.json$")
 
 
 class DurableStoreError(EventStoreError):
     """Ошибка durable commit/push: fail-closed, run падает."""
+
+
+def _validate_ledger_name(name: str) -> str:
+    """Fail-closed проверка имени ledger-файла (защита от path traversal)."""
+
+    if not _LEDGER_NAME.fullmatch(name):
+        raise DurableStoreError(f"invalid delivery ledger name: {name!r}")
+    return name
 
 
 class PushRejected(Exception):
@@ -302,7 +313,7 @@ class GitLedger:
                 # нет, и в allowlist коммита он попасть не должен.
                 path.unlink()
                 continue
-            records[path.name] = path.read_bytes()
+            records[_validate_ledger_name(path.name)] = path.read_bytes()
         return records
 
     def commit(self) -> LedgerCommitResult:
@@ -314,6 +325,7 @@ class GitLedger:
             self.repo.sync()
             written: list[str] = []
             for name, raw in sorted(local.items()):
+                _validate_ledger_name(name)
                 target = self.repo.root / self.ledger_dir / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 current = target.read_bytes() if target.exists() else None
@@ -361,6 +373,7 @@ def _parse_ledger(raw: bytes, name: str, label: str) -> tuple[list[str], dict[st
 def merge_ledger(current: bytes | None, incoming: bytes, name: str) -> bytes:
     """Слить received_by: success («delivered») не понижается, identity обязан совпасть."""
 
+    _validate_ledger_name(name)
     if current is not None and not current.strip():
         # Пустой файл (bus открыл, но ничего не записал) не считается записью.
         current = None
@@ -468,16 +481,28 @@ def _read_event_source(value: str | None) -> str:
 
 
 def _emit_outputs(values: Mapping[str, Any]) -> None:
-    """GitHub Actions outputs через $GITHUB_OUTPUT (иначе просто stdout)."""
+    """GitHub Actions outputs через $GITHUB_OUTPUT (иначе просто stdout).
+
+    Файл открывается через ``with`` (дескриптор закрывается и на ошибке
+    записи). OSError на открытии/записи/печати не выходит сырым traceback:
+    сначала санитизируются credentials, затем DurableStoreError (fail-closed
+    обрабатывается в main как у прочих сбоев шага).
+    """
 
     lines = [f"{key}={value}" for key, value in values.items()]
     target = os.environ.get("GITHUB_OUTPUT", "").strip()
-    if target:
-        with open(target, "a", encoding="utf-8") as handle:
-            for line in lines:
-                handle.write(line + "\n")
-        return
-    print("\n".join(lines))
+    try:
+        if target:
+            with open(target, "a", encoding="utf-8") as handle:
+                for line in lines:
+                    handle.write(line + "\n")
+            return
+        print("\n".join(lines))
+    except OSError as exc:
+        raise DurableStoreError(
+            "cannot write GitHub Actions outputs: "
+            f"{sanitize_git_output(str(exc))}"
+        ) from exc
 
 
 def _common_arguments(parser: argparse.ArgumentParser) -> None:
@@ -506,6 +531,16 @@ def _load_registry_quietly(path: str | os.PathLike[str]) -> ModuleRegistry | Non
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except DurableStoreError as exc:
+        # Сбой _emit_outputs (или подобный) не выходит сырым traceback наружу:
+        # сообщение уже санитизировано, fail-closed exit код 1.
+        print(f"event-store failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fah_connection.durable_store",
         description="Durable event-store (commit+push) для GitHub Actions",

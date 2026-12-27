@@ -821,6 +821,211 @@ class BoundedEventReadTest(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
 
 
+class DurableHygieneTest(unittest.TestCase):
+    """Находки №7+№10 аудита fah-connection: _emit_outputs и ledger-имя."""
+
+    VALID_NAME = "a" * 64 + ".json"
+    LEDGER = "data/events.jsonl.delivery"
+
+    def _incoming(self) -> bytes:
+        body = json.dumps(
+            {"identity": ["id", "event-1"], "received_by": {"telegram": "delivered"}}
+        )
+        return (body + "\n").encode("utf-8")
+
+    def test_emit_outputs_closes_handle_and_writes_lines(self) -> None:
+        from fah_connection.durable_store import _emit_outputs
+
+        opened: list[tuple] = []
+        written: list[str] = []
+
+        class FakeHandle:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def __enter__(self) -> "FakeHandle":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                self.closed = True
+
+            def write(self, text: str) -> int:
+                written.append(text)
+                return len(text)
+
+        handle = FakeHandle()
+
+        def fake_open(*args: object, **kwargs: object) -> FakeHandle:
+            opened.append((args, kwargs))
+            return handle
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = str(Path(temp) / "github-output")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": target}), \
+                    mock.patch("builtins.open", new=fake_open):
+                _emit_outputs({"status": "appended", "attempts": 1, "sha": "abc"})
+        self.assertEqual(opened[0][0][0], target)
+        self.assertEqual(opened[0][0][1:], ("a",))
+        self.assertEqual(opened[0][1], {"encoding": "utf-8"})
+        self.assertEqual(
+            written, ["status=appended\n", "attempts=1\n", "sha=abc\n"]
+        )
+        self.assertTrue(handle.closed, "file handle was not closed via with")
+
+    def test_emit_outputs_open_oserror_is_sanitized_durable_error(self) -> None:
+        from fah_connection.durable_store import _emit_outputs
+
+        leaked_url = "https://user:topsecret@example.com/output"
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": "/tmp/out"}), \
+                mock.patch(
+                    "builtins.open",
+                    side_effect=OSError(f"cannot open {leaked_url}"),
+                ):
+            with self.assertRaises(DurableStoreError) as caught:
+                _emit_outputs({"status": "appended"})
+        message = str(caught.exception)
+        self.assertIn("cannot write GitHub Actions outputs", message)
+        self.assertNotIn("topsecret", message)
+        self.assertIn("https://***@example.com/output", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_emit_outputs_write_oserror_closes_handle(self) -> None:
+        from fah_connection.durable_store import _emit_outputs
+
+        closed = {"value": False}
+
+        class FailingHandle:
+            def __enter__(self) -> "FailingHandle":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                closed["value"] = True
+
+            def write(self, text: str) -> int:
+                raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = str(Path(temp) / "github-output")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": target}), \
+                    mock.patch("builtins.open", return_value=FailingHandle()):
+                with self.assertRaises(DurableStoreError) as caught:
+                    _emit_outputs({"status": "appended"})
+        self.assertIn("cannot write GitHub Actions outputs", str(caught.exception))
+        self.assertIn("disk full", str(caught.exception))
+        self.assertTrue(closed["value"], "file handle was not closed on write error")
+
+    def test_cli_emit_outputs_oserror_has_no_traceback_and_exits_one(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+
+        from fah_connection.durable_store import main
+
+        with tempfile.TemporaryDirectory() as temp:
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            # Каталог вместо файла: open(target, "a") даёт IsADirectoryError.
+            with mock.patch.dict(
+                os.environ,
+                {"EVENT_JSON": "not json", "GITHUB_OUTPUT": temp},
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["append", "--repo", temp])
+            text = stderr.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("event-store failed: cannot write GitHub Actions outputs", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_merge_ledger_rejects_traversal_and_weird_names(self) -> None:
+        incoming = self._incoming()
+        for name in (
+            "../evil",
+            "../evil.json",
+            "a/b",
+            "a/b.json",
+            "x..y",
+            "x..y.json",
+            "/etc/passwd",
+            "short.json",
+            "A" * 64 + ".json",
+            "a" * 64 + ".json.bak",
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(DurableStoreError) as caught:
+                    merge_ledger(None, incoming, name)
+                self.assertIn("invalid delivery ledger name", str(caught.exception))
+
+    def test_merge_ledger_accepts_valid_sha256_name(self) -> None:
+        merged = json.loads(merge_ledger(None, self._incoming(), self.VALID_NAME))
+        self.assertEqual(merged["received_by"], {"telegram": "delivered"})
+
+    def test_ledger_rejects_invalid_filename_fail_closed(self) -> None:
+        origin = GitOrigin(self)
+        clone = origin.clone()
+        head = origin.sha()
+        ledger_dir = clone / self.LEDGER
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        target = ledger_dir / "x..y.json"
+        target.write_text(self._incoming().decode("utf-8"), encoding="utf-8")
+        with self.assertRaises(DurableStoreError) as caught:
+            GitLedger(
+                clone,
+                self.LEDGER,
+                branch="main",
+                attempts=2,
+                sleep=lambda _seconds: None,
+            ).commit()
+        self.assertIn("invalid delivery ledger name", str(caught.exception))
+        self.assertEqual(origin.sha(), head)
+
+    def test_ledger_valid_remote_name_is_read_and_merged(self) -> None:
+        origin = GitOrigin(self)
+        remote = origin.clone()
+        target = remote / self.LEDGER / self.VALID_NAME
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(
+                {
+                    "identity": ["id", "event-1"],
+                    "received_by": {"telegram": "delivered"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        _git(remote, "add", ".")
+        _git(
+            remote,
+            "-c", "user.name=test", "-c", "user.email=test@example.com",
+            "commit", "--quiet", "-m", "remote ledger",
+        )
+        _git(remote, "push", "--quiet", "origin", "HEAD:main")
+        # Локально другой доставленный модуль: merge читает валидный ledger с ветки.
+        local = origin.clone()
+        target_local = local / self.LEDGER / self.VALID_NAME
+        target_local.parent.mkdir(parents=True, exist_ok=True)
+        target_local.write_text(
+            json.dumps(
+                {
+                    "identity": ["id", "event-1"],
+                    "received_by": {"hello-export": "delivered"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        result = GitLedger(
+            local,
+            self.LEDGER,
+            branch="main",
+            attempts=2,
+            sleep=lambda _seconds: None,
+        ).commit()
+        self.assertTrue(result.committed)
+        stored = json.loads(origin.show(f"{self.LEDGER}/{self.VALID_NAME}"))
+        self.assertEqual(
+            stored["received_by"],
+            {"telegram": "delivered", "hello-export": "delivered"},
+        )
+
+
 class CommittedLedgerOnCleanRunnerTest(unittest.TestCase):
     """Семантика #5 на чистом runner: ledger из git-коммита останавливает повтор."""
 
