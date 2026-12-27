@@ -571,6 +571,67 @@ raise SystemExit(0)
         self.assertNotIn("super-secret-value", output)
         self.assertIn("***", output)
 
+    def test_duplicate_stderr_redacts_identity_from_payload(self) -> None:
+        # identity (id/run_id) приходит из payload продюсера: дубликат-строка
+        # в stderr не печатает известные секреты и типовые токены даже для
+        # legacy-строки store, записанной до redaction (сырой id в JSONL).
+        # Такая строка живёт в store, поэтому проверяем ИМЕННО печать, а не
+        # normalize_event: без redact на печати тест падает.
+        self.module("probe", required_secrets=["FAH_TEST_SECRET"])
+        registry_path = self.registry(registry_entry("probe"))
+        raw_id = "run-1 hidden-secret-123"
+        payload = dict(EVENT, id=raw_id)
+        # Legacy-запись: сырой id в JSONL, как её оставил старый writer до
+        # redaction в store. normalize_event нового payload такой id уже
+        # отредактировал бы (секрет в env), поэтому duplicate-строку берём
+        # именно из append над legacy-store с пустыми secret_values.
+        legacy = {
+            "schema": "fah-event/v1",
+            "type": EVENT["type"],
+            "title": EVENT["title"],
+            "detail": EVENT["detail"],
+            "url": EVENT["url"],
+            "source": EVENT["source"],
+            "received_at": "2026-01-01T00:00:00.000Z",
+            "id": raw_id,
+        }
+        self.store.path.parent.mkdir(parents=True, exist_ok=True)
+        self.store.path.write_text(
+            json.dumps(legacy, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        duplicate = self.store.append(payload, secret_values=())
+        self.assertFalse(duplicate.appended)
+        self.assertEqual(duplicate.event["id"], raw_id)
+        bus = EventBus(self.store, registry_path=registry_path)
+        # На печати дубликата секрет уже известен (env): без redact в
+        # bus._deliver сырой id попал бы в stderr — тест обязан упасть.
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"FAH_TEST_SECRET": "hidden-secret-123"}, clear=False), \
+             redirect_stderr(stderr):
+            bus._deliver(duplicate, bus._load_registry())
+        self.assertIn("duplicate", stderr.getvalue())
+        self.assertNotIn("hidden-secret-123", stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_duplicate_stderr_redacts_identity_token_from_payload(self) -> None:
+        # identity (id) приходит из payload продюсера: дубликат-строка в stderr
+        # не печатает типовые токены даже после нормализации в store.
+        self.module("probe", required_secrets=["FAH_TEST_SECRET"])
+        registry_path = self.registry(registry_entry("probe"))
+        payload = dict(
+            EVENT,
+            id="run-1 https://x.example/cb?token=super-secret-value",
+        )
+        self.publish(registry_path, payload)
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"FAH_TEST_SECRET": "super-secret-value"}, clear=False), \
+             redirect_stderr(stderr):
+            second = self.publish(registry_path, payload)
+        self.assertFalse(second.append.appended)
+        self.assertIn("duplicate", stderr.getvalue())
+        self.assertNotIn("super-secret-value", stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
 
 class HelloExportTest(BusTestCase):
     def test_hello_export_receives_event_and_writes_export_file(self) -> None:

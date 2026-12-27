@@ -433,6 +433,66 @@ class DurableStoreCliTest(unittest.TestCase):
         self.assertIn("https://***@github.com/o/r.git", sanitized)
 
 
+class DurableStoreCliSecretRedactionTest(unittest.TestCase):
+    """CLI append чистит секреты так же, как Bus-путь (без ручной передачи)."""
+
+    def setUp(self) -> None:
+        self.origin = GitOrigin(self)
+
+    def test_cli_append_redacts_secret_values_from_registry_env(self) -> None:
+        from fah_connection.durable_store import main
+
+        secret = "super-secret-value-456"
+        clone = self.origin.clone()
+        module_dir = write_module(
+            clone, "probe", RECORD_SCRIPT, required_secrets=["FAH_TEST_SECRET"]
+        )
+        write_registry(
+            clone, [registry_entry("probe", manifest="modules/probe/module.yml")]
+        )
+        _git(clone, "add", ".")
+        _git(
+            clone,
+            "-c", "user.name=test", "-c", "user.email=test@example.com",
+            "commit", "--quiet", "-m", "registry",
+        )
+        _git(clone, "push", "--quiet", "origin", "HEAD:main")
+        self.origin.sha()  # origin обновлён; CLI сам делает fetch/reset
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "github-output"
+            environment = {
+                "EVENT_JSON": json.dumps(
+                    {
+                        "type": "daily_digest",
+                        "title": f"daily {secret}",
+                        "detail": "token=abc",
+                        "url": "https://example.com/cb?token=abc123&x=1",
+                    }
+                ),
+                "FAH_TEST_SECRET": secret,
+                "GITHUB_OUTPUT": str(output),
+            }
+            environment_full = dict(os.environ)
+            environment_full.update(environment)
+            with mock.patch.dict(os.environ, environment_full, clear=True):
+                code = main(
+                    [
+                        "append",
+                        "--repo", str(clone),
+                        "--store", "data/events.jsonl",
+                        "--registry", str(module_dir.parent.parent / "modules.json"),
+                        "--branch", "main",
+                        "--attempts", "2",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("status=appended", output.read_text(encoding="utf-8"))
+        content = self.origin.show("data/events.jsonl").decode("utf-8")
+        self.assertNotIn(secret, content)
+        self.assertNotIn("abc123", content)
+        self.assertIn("***", content)
+
+
 class CommittedLedgerOnCleanRunnerTest(unittest.TestCase):
     """Семантика #5 на чистом runner: ledger из git-коммита останавливает повтор."""
 
