@@ -360,6 +360,12 @@ def _parse_ledger(raw: bytes, name: str, label: str) -> tuple[list[str], dict[st
         raise DurableStoreError(
             f"{label} delivery ledger {name} is not valid JSON: {exc.__class__.__name__}"
         ) from exc
+    except (RecursionError, ValueError) as exc:
+        # Глубокая вложенность (RecursionError) и int > 4300 цифр (ValueError)
+        # не должны выходить сырым traceback мимо DurableStoreError.
+        raise DurableStoreError(
+            f"{label} delivery ledger {name} is not valid JSON: {exc.__class__.__name__}"
+        ) from exc
     if not isinstance(document, dict):
         raise DurableStoreError(f"{label} delivery ledger {name} is not an object")
     identity = document.get("identity")
