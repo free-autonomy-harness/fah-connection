@@ -18,7 +18,7 @@ from fah_connection.errors import RegistryValidationError
 from fah_connection.event_store import EventStore
 from fah_connection.modules import ModuleRegistry, validate_registry
 from fah_connection.sources import ModuleSourceLoader
-from support import RECORD_SCRIPT, GitModuleFixture, write_module
+from support import RECORD_SCRIPT, GitModuleFixture, registry_entry, write_module, write_registry
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +50,82 @@ class RepositoryRegistryTest(unittest.TestCase):
             self.assertEqual(entry.manifest_path.parent, entry.module_dir)
         hello = next(entry for entry in registry.entries if entry.name == "hello-export")
         self.assertTrue(hello.effective_enabled)
+
+    def test_secret_values_from_env_skip_config_variables_and_short_values(self) -> None:
+        from fah_connection.modules import secret_values_from_env
+
+        registry = ModuleRegistry.load(ROOT / "modules.json")
+        env = {
+            # Настоящие секреты — редактируются.
+            "TELEGRAM_BOT_TOKEN": "123456:real-bot-token",
+            "GITHUB_TOKEN": "ghp_real_token_value_1234567890",
+            "FAH_WEBHOOK_SECRET": "webhook-secret-value",
+            # Конфиг в required_secrets — НЕ редактируется (иначе режет текст события).
+            "FAH_HELLO_EXPORT_OUT": "/tmp/hello-export.jsonl",
+            "FAH_ISSUE_REPO": "owner/repo",
+            "FAH_ISSUE_SYNC_MODE": "dry-run",
+            "TELEGRAM_CHAT_ID": "42",
+            "FAH_WEBHOOK_URL": "https://hooks.example.com/notify?token=capability",
+            # Короткое значение даже с секретным именем — не редактируется.
+            "FAH_SHORT_TOKEN": "short",
+        }
+        values = secret_values_from_env(registry, env)
+        self.assertIn("123456:real-bot-token", values)
+        self.assertIn("ghp_real_token_value_1234567890", values)
+        self.assertIn("webhook-secret-value", values)
+        for config in (
+            "/tmp/hello-export.jsonl",
+            "owner/repo",
+            "dry-run",
+            "42",
+            "https://hooks.example.com/notify?token=capability",
+            "short",
+        ):
+            self.assertNotIn(config, values)
+
+    def test_bus_does_not_mangle_config_values_or_received_at(self) -> None:
+        # conn-audit4 P1: конфиг-переменные из required_secrets (owner/repo, 42)
+        # не должны вырезаться из свободного текста события и ломать received_at.
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            registry_path = write_registry(
+                base, [registry_entry("probe", manifest="modules/probe/module.yml")]
+            )
+            write_module(
+                base,
+                "probe",
+                RECORD_SCRIPT,
+                required_secrets=[
+                    "FAH_ISSUE_REPO",
+                    "TELEGRAM_CHAT_ID",
+                    "FAH_TEST_SECRET",
+                ],
+            )
+            env = {
+                "FAH_ISSUE_REPO": "owner/repo",
+                "TELEGRAM_CHAT_ID": "42",
+                "FAH_TEST_SECRET": "real-secret-value-123",
+            }
+            store = EventStore(base / "events.jsonl")
+            with mock.patch.dict(os.environ, env, clear=False):
+                result = EventBus(store, registry_path=registry_path).publish(
+                    {
+                        "type": "publish_dispatched",
+                        "title": "publish owner/repo",
+                        "detail": "received 42 at 06:42 and real-secret-value-123",
+                        "url": "https://github.com/owner/repo/issues/1",
+                    }
+                )
+            self.assertTrue(result.append.appended)
+            stored = store.read_events()[0]
+            self.assertEqual(stored["title"], "publish owner/repo")
+            self.assertIn("06:42", stored["detail"])
+            self.assertNotIn("real-secret-value-123", json.dumps(stored))
+            self.assertEqual(stored["url"], "https://github.com/owner/repo/issues/1")
+            self.assertRegex(
+                stored["received_at"],
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$",
+            )
 
     def test_t121_trio_enabled_flags_are_consistent_with_manifests(self) -> None:
         # Трио примеров T121 (#13 webhook-notify, #14 telegram-digest,

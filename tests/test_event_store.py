@@ -841,5 +841,124 @@ class LegacyIdentityTest(unittest.TestCase):
         )
 
 
+class SecretRedactionScopeTest(unittest.TestCase):
+    """conn-audit4 P1: редактируется только свободный текст, не служебные поля."""
+
+    def test_received_at_is_never_redacted_by_secret_value(self) -> None:
+        # TELEGRAM_CHAT_ID=42 больше не попадает в secret_values, но даже явное
+        # значение секрета "42" не должно ломать ISO-метку received_at.
+        event = normalize_event(
+            {"type": "daily_digest", "title": "42 events", "detail": "id=42"},
+            received_at="2026-12-28T06:42:00Z",
+            secret_values=["42"],
+        )
+        self.assertEqual(event["received_at"], "2026-12-28T06:42:00Z")
+        self.assertEqual(event["title"], "*** events")
+        self.assertEqual(event["detail"], "id=***")
+
+    def test_service_fields_survive_secret_redaction(self) -> None:
+        event = normalize_event(
+            {
+                "type": "publish_dispatched",
+                "title": "owner/repo publish",
+                "detail": "https://github.com/owner/repo/issues/1",
+                "run_id": "42",
+                "id": "42",
+            },
+            received_at="2026-06-42T00:00:00Z".replace("42", "01"),
+            secret_values=["owner/repo", "42"],
+        )
+        self.assertEqual(event["received_at"], "2026-06-01T00:00:00Z")
+        self.assertEqual(event["run_id"], "42")
+        self.assertEqual(event["title"], "*** publish")
+        self.assertEqual(event["id"], "***")
+
+    def test_surrogate_text_is_rejected_cleanly(self) -> None:
+        for payload in (
+            {"type": "daily_digest", "title": "\ud800"},
+            {"type": "daily_digest", "title": "ok", "detail": "x\udfff"},
+            {"type": "daily_digest", "title": "ok", "id": "\ud800"},
+            {"type": "daily_digest", "title": "ok", "url": "https://e/\ud800"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(EventValidationError) as caught:
+                normalize_event(payload)
+            self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
+
+    def test_surrogate_payload_does_not_create_store(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            store = EventStore(path)
+            with self.assertRaises(EventValidationError):
+                store.append({"type": "daily_digest", "title": "\ud800"})
+            self.assertFalse(path.exists())
+
+    def test_surrogate_identity_is_rejected_cleanly(self) -> None:
+        with self.assertRaises(EventValidationError) as caught:
+            event_identity({"type": "daily_digest", "title": "\ud800"})
+        self.assertNotIsInstance(caught.exception, UnicodeEncodeError)
+
+    def test_surrogate_in_legacy_store_line_is_event_store_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            path.write_text('{"type": "daily_digest", "title": "\\ud800"}\n', encoding="utf-8")
+            with self.assertRaises(EventStoreError):
+                EventStore(path).read_events()
+
+
+class StoreDecodeAndSymlinkTest(unittest.TestCase):
+    """conn-audit4 P3: huge-int JSON, surrogate-строка и symlink store."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tempdir.name)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_huge_integer_json_line_is_event_store_error(self) -> None:
+        path = self.base / "events.jsonl"
+        path.write_text(
+            '{"type": "daily_digest", "title": "daily", "run_id": ' + "9" * 5000 + "}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore(path).read_events()
+        self.assertNotIsInstance(caught.exception, ValueError)
+
+    def test_deeply_nested_json_line_is_event_store_error(self) -> None:
+        path = self.base / "events.jsonl"
+        path.write_text('{"a":' * 60000 + "1" + "}" * 60000 + "\n", encoding="utf-8")
+        with self.assertRaises(EventStoreError):
+            EventStore(path).read_events()
+
+    def test_symlink_store_read_is_rejected_and_target_untouched(self) -> None:
+        target = self.base / "target.txt"
+        target.write_text("do-not-touch\n", encoding="utf-8")
+        link = self.base / "events.jsonl"
+        link.symlink_to(target)
+        with self.assertRaises(EventStoreError):
+            EventStore(link).read_events()
+        self.assertEqual(target.read_text(encoding="utf-8"), "do-not-touch\n")
+
+    def test_symlink_store_append_is_rejected_and_target_untouched(self) -> None:
+        target = self.base / "target.txt"
+        target.write_text("do-not-touch\n", encoding="utf-8")
+        link = self.base / "events.jsonl"
+        link.symlink_to(target)
+        with self.assertRaises(EventStoreError):
+            EventStore(link).append({"type": "daily_digest", "title": "daily"})
+        self.assertEqual(target.read_text(encoding="utf-8"), "do-not-touch\n")
+
+    def test_dangling_symlink_store_is_rejected(self) -> None:
+        target = self.base / "missing.txt"
+        link = self.base / "events.jsonl"
+        link.symlink_to(target)
+        with self.assertRaises(EventStoreError):
+            EventStore(link).read_events()
+        with self.assertRaises(EventStoreError):
+            EventStore(link).append({"type": "daily_digest", "title": "daily"})
+        self.assertFalse(target.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
