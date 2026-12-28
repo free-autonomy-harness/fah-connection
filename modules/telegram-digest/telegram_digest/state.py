@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -122,7 +123,7 @@ def _bounded_seen(seen: Mapping[str, Any]) -> dict[str, float]:
             continue
         try:
             stamp = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             stamp = 0.0
         normalized[text] = max(normalized.get(text, stamp), stamp)
     return _lru(normalized)
@@ -143,7 +144,7 @@ def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
     pending = [item for item in pending if item][-MAX_PENDING:]
     try:
         window_started = float(document.get("window_started", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         window_started = 0.0
     result = {
         "version": STATE_VERSION,
@@ -173,14 +174,23 @@ def bounded(document: Mapping[str, Any]) -> dict[str, Any]:
 
 def _quarantine(path: Path, raw: bytes) -> Path | None:
     quarantine = path.with_name(path.name + ".corrupt")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with quarantine.open("ab") as handle:
+        fd = os.open(quarantine, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "ab") as handle:
+            fd = -1
             handle.write(raw)
             if raw and not raw.endswith(b"\n"):
                 handle.write(b"\n")
             handle.flush()
             os.fsync(handle.fileno())
     except OSError:
+        if fd >= 0:
+            os.close(fd)
         return None
     return quarantine
 
@@ -191,7 +201,9 @@ def _parse(raw: bytes, path: Path, now: float) -> dict[str, Any]:
         return empty_state(now)
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError, UnicodeDecodeError, json.JSONDecodeError):
+        # int > 4300 цифр кидает сырой ValueError, глубокая вложенность -
+        # RecursionError; оба должны вести в карантин, а не ронять consume.
         document = None
     if not isinstance(document, dict) or document.get("version") != STATE_VERSION:
         location = _quarantine(path, raw)
@@ -204,7 +216,7 @@ def _parse(raw: bytes, path: Path, now: float) -> dict[str, Any]:
         return empty_state(now)
     try:
         window_started = float(document.get("window_started", now))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         window_started = now
     pending: list[dict[str, str]] = []
     raw_pending = document.get("pending")
@@ -224,7 +236,7 @@ def _parse(raw: bytes, path: Path, now: float) -> dict[str, Any]:
                 continue
             try:
                 stamp = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 stamp = now
             seen[text] = max(seen.get(text, stamp), stamp)
     return {
@@ -261,6 +273,33 @@ def _save(handle: Any, document: Mapping[str, Any]) -> None:
     os.fsync(handle.fileno())
 
 
+def _prepare_state_dir(parent: Path) -> None:
+    """Каталог state только наш, не symlink, режим 0o700 (fail-closed)."""
+    try:
+        info = os.lstat(parent)
+    except FileNotFoundError:
+        try:
+            parent.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+        try:
+            info = os.lstat(parent)
+        except OSError as exc:
+            raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+    except OSError as exc:
+        raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise StateError("state unavailable: unsafe state directory")
+    if info.st_uid != os.getuid():
+        raise StateError("state unavailable: foreign state directory")
+    try:
+        os.chmod(parent, 0o700)
+    except OSError as exc:
+        raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+
+
 @contextmanager
 def locked(
     chat_id: str, *, now: float, directory: Path | None = None
@@ -273,10 +312,24 @@ def locked(
     """
     path = state_path(chat_id, directory)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a+b")
+        _prepare_state_dir(path.parent)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StateError("state unavailable: symlink refused") from exc
+        raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise StateError("state unavailable: not a regular file")
+        os.fchmod(fd, 0o600)
+        handle = os.fdopen(fd, "r+b")
+        fd = -1
     except OSError as exc:
         raise StateError(f"state unavailable: {exc.__class__.__name__}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     locked_fd = False
     try:
         _acquire(handle.fileno())
