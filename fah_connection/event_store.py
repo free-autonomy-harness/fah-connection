@@ -38,6 +38,9 @@ EVENT_FIELDS = (
 _IDENTITY_FIELDS = ("type", "title", "detail", "url", "source")
 # Поля legacy-записи для стабильного производного ключа дедупа (run_id+event+ts).
 _LEGACY_IDENTITY_FIELDS = ("run_id", "type", "title", "detail", "url", "source", "received_at")
+# Свободный текст события, который редактируется; schema/received_at/run_id —
+# служебные поля контракта и не редактируются.
+_REDACTED_EVENT_FIELDS = ("type", "title", "detail", "url", "source", "id")
 # Секреты в свободном тексте: значения известных секретов и типовые паттерны.
 _SECRET_QUERY = re.compile(
     r"(?i)([?&](?:api_?key|token|access_token|secret|password|key)=)[^&#\s]+"
@@ -75,11 +78,23 @@ def default_store_path() -> Path:
     return Path(os.environ.get("FAH_EVENT_STORE", str(DEFAULT_STORE_PATH)))
 
 
+def _validate_utf8_text(value: str, field: str) -> str:
+    """Отклонить строку с lone-surrogate (не кодируется в UTF-8, fail-closed)."""
+
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EventValidationError(
+            f"{field} contains text that cannot be encoded as UTF-8"
+        ) from exc
+    return value
+
+
 def _required_text(payload: Mapping[str, Any], field: str) -> str:
     value = payload.get(field)
     if not isinstance(value, str) or not value.strip():
         raise EventValidationError(f"{field} must be a non-empty string")
-    return value.strip()
+    return _validate_utf8_text(value.strip(), field)
 
 
 def _optional_text(payload: Mapping[str, Any], field: str, default: str = "") -> str:
@@ -88,7 +103,7 @@ def _optional_text(payload: Mapping[str, Any], field: str, default: str = "") ->
         value = ""
     if not isinstance(value, str):
         raise EventValidationError(f"{field} must be a string")
-    return value.strip()
+    return _validate_utf8_text(value.strip(), field)
 
 
 def _optional_identifier(payload: Mapping[str, Any], field: str) -> str | None:
@@ -100,7 +115,7 @@ def _optional_identifier(payload: Mapping[str, Any], field: str) -> str | None:
     normalized = str(value).strip()
     if not normalized:
         return None
-    return normalized
+    return _validate_utf8_text(normalized, field)
 
 
 def _positive_integer(payload: Mapping[str, Any], field: str) -> str | None:
@@ -164,16 +179,6 @@ def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
     return _BEARER.sub(r"\1***", text)
 
 
-def _redact(value: Any, secret_values: Iterable[str]) -> Any:
-    if isinstance(value, str):
-        return redact_text(value, secret_values)
-    if isinstance(value, list):
-        return [_redact(item, secret_values) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _redact(item, secret_values) for key, item in value.items()}
-    return value
-
-
 def _canonical_json(fields: Iterable[str], event: Mapping[str, Any]) -> str:
     return json.dumps(
         {key: event.get(key) for key in fields},
@@ -184,9 +189,14 @@ def _canonical_json(fields: Iterable[str], event: Mapping[str, Any]) -> str:
 
 
 def _digest(fields: Iterable[str], event: Mapping[str, Any]) -> str:
-    return "sha256:" + hashlib.sha256(
-        _canonical_json(fields, event).encode("utf-8")
-    ).hexdigest()
+    try:
+        encoded = _canonical_json(fields, event).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # Lone-surrogate в legacy-строке/прямом вызове event_identity: не трассировка.
+        raise EventValidationError(
+            "event contains text that cannot be encoded as UTF-8"
+        ) from exc
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def _legacy_identity(event: Mapping[str, Any]) -> str:
@@ -247,7 +257,11 @@ def normalize_event(
     if run_id is not None:
         event["run_id"] = run_id
     # Секреты вычищаются до вывода id: в store/export не остаётся их значений.
-    event = _redact(event, secret_values)
+    # Редактируется только свободный текст: служебные schema/received_at/run_id
+    # не трогаем, иначе значение секрета (например, "42") ломает ISO-метку.
+    for field in _REDACTED_EVENT_FIELDS:
+        if isinstance(event.get(field), str):
+            event[field] = redact_text(event[field], secret_values)
     # Если продюсер не прислал идентификатор, выводим канонический id сами:
     # повтор того же события (без id/run_id) дедуплицируется в store.
     event["id"] = str(event.get("id") or _event_id(event))
@@ -295,8 +309,20 @@ def _decode_event(line: bytes, line_number: int, path: Path) -> dict[str, Any]:
         event = json.loads(text)
     except json.JSONDecodeError as exc:
         raise EventStoreError(f"invalid JSONL at line {line_number} in {path}") from exc
+    except (ValueError, RecursionError) as exc:
+        # int > 4300 цифр (ValueError) и глубокая вложенность (RecursionError):
+        # сырые исключения json.loads не должны давать traceback вместо отказа.
+        raise EventStoreError(f"invalid JSONL at line {line_number} in {path}") from exc
     if not isinstance(event, dict):
         raise EventStoreError(f"event at line {line_number} in {path} is not an object")
+    try:
+        # JSON-escape "\ud800" декодируется в lone-surrogate: в UTF-8 не
+        # кодируется (append/дайджест упали бы), поэтому строка невалидна.
+        json.dumps(event, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EventStoreError(
+            f"invalid unicode text at line {line_number} in {path}"
+        ) from exc
     if "received_at" in event:
         try:
             _validate_received_at(event["received_at"])
@@ -378,11 +404,13 @@ def _open_store_file(path: Path, *, create: bool = False, writable: bool = False
 
     O_NONBLOCK: открытие FIFO не виснет навсегда; fstat до чтения: FIFO/
     устройство (/dev/zero бесконечен и съедает память при чтении)/каталог
-    отвергаются, как и в manifest/modules/bus-читателях. Один дескриптор на
-    всю операцию: второй flock того же файла в этом же процессе упал бы в
-    self-deadlock (flock конфликтует между открытиями-описаниями).
+    отвергаются, как и в manifest/modules/bus-читателях. O_NOFOLLOW: symlink
+    store отвергается (fail-closed), цель symlink не читается и не
+    перезаписывается. Один дескриптор на всю операцию: второй flock того же
+    файла в этом же процессе упал бы в self-deadlock (flock конфликтует между
+    открытиями-описаниями).
     """
-    flags = os.O_NONBLOCK
+    flags = os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     if writable:
         flags |= os.O_RDWR
     else:
@@ -411,7 +439,9 @@ class EventStore:
         self.path = Path(path) if path is not None else default_store_path()
 
     def read_events(self) -> list[dict[str, Any]]:
-        if not self.path.exists():
+        # lexists: висячий symlink тоже должен дойти до O_NOFOLLOW-отказа, а не
+        # выглядеть как отсутствующий store.
+        if not os.path.lexists(self.path):
             return []
         fd = _open_store_file(self.path)
         try:
@@ -446,9 +476,15 @@ class EventStore:
         directory_existed = directory.exists()
         directory.mkdir(parents=True, exist_ok=True)
         file_existed = self.path.exists()
-        encoded = (
-            json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        )
+        try:
+            encoded = (
+                json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                + b"\n"
+            )
+        except UnicodeEncodeError as exc:
+            raise EventValidationError(
+                "event contains text that cannot be encoded as UTF-8"
+            ) from exc
         if file_existed:
             fd = _open_store_file(self.path, writable=True)
         else:

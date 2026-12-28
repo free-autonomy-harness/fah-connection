@@ -166,6 +166,28 @@ def default_registry_path() -> Path:
     return Path(os.environ.get("FAH_MODULES", str(DEFAULT_REGISTRY_PATH)))
 
 
+# required_secrets в контракте ядра — это и секреты, и обязательные
+# конфиг-переменные (FAH_HELLO_EXPORT_OUT, FAH_ISSUE_REPO, FAH_ISSUE_SYNC_MODE,
+# TELEGRAM_CHAT_ID, FAH_WEBHOOK_URL). В redaction store попадают только
+# значения с секретоподобным именем (SECRET/TOKEN/KEY/PASSWORD/...): иначе
+# обычный текст события (owner/repo, 42 из received_at) вырезается как секрет.
+_SECRET_VARIABLE_RE = re.compile(
+    r"(?i)(?<![a-z0-9])"
+    r"(?:secrets?|token|api[_-]?key|access[_-]?key|private[_-]?key|keys?|"
+    r"passw(?:or)?d|credentials?|auth|bearer)"
+    r"(?![a-z0-9])"
+)
+# Значение короче 8 символов слишком часто встречается в обычном тексте
+# события (42, live, dry-run): маскировать его как секрет нельзя.
+MIN_SECRET_VALUE_LENGTH = 8
+
+
+def _is_secret_variable(name: str, value: str) -> bool:
+    """Настоящий секрет для redaction: секретоподобное имя и длина >= 8."""
+
+    return len(value) >= MIN_SECRET_VALUE_LENGTH and bool(_SECRET_VARIABLE_RE.search(name))
+
+
 def secret_values_from_env(
     registry: "ModuleRegistry | None", env: Mapping[str, str] | None = None
 ) -> tuple[str, ...]:
@@ -173,6 +195,8 @@ def secret_values_from_env(
 
     Единый источник для шины (``bus.EventBus``) и CLI durable-store: кто бы
     ни аппендил событие, секрет-паттерны вычищаются до записи в JSONL.
+    Конфиг-переменные из required_secrets (не секреты) и слишком короткие
+    значения отбрасываются: см. :func:`_is_secret_variable`.
     """
 
     if registry is None:
@@ -182,7 +206,7 @@ def secret_values_from_env(
     for entry in registry.entries:
         for name in entry.module.required_secrets:
             value = environment.get(name, "")
-            if value.strip():
+            if value.strip() and _is_secret_variable(name, value):
                 values.append(value)
     return tuple(values)
 
