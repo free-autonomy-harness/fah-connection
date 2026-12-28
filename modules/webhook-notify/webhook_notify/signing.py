@@ -50,6 +50,22 @@ def header_value(value: Any) -> str:
     return _HEADER_UNSAFE.sub("?", _text(value))[:_MAX_HEADER_VALUE]
 
 
+def event_id_header(value: Any) -> str:
+    """X-FAH-Event-Id: printable ASCII, ≤200 символов, без коллизий длинных id.
+
+    Простое обрезание до 200 теряет различие двух длинных id и ломает dedup
+    получателя. Если санитизированный id длиннее 200, оставляем префикс и
+    добавляем стабильный sha256-суффикс: один id на всех retry даёт один и
+    тот же заголовок, разные id различаются.
+    """
+    sanitized = _HEADER_UNSAFE.sub("?", _text(value))
+    if len(sanitized) <= _MAX_HEADER_VALUE:
+        return sanitized
+    digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:16]
+    suffix = f"~{digest}"
+    return sanitized[: _MAX_HEADER_VALUE - len(suffix)] + suffix
+
+
 def event_payload(event: Mapping[str, Any]) -> dict[str, str]:
     """Whitelist полей события; ``run_id`` добавляется только когда он есть."""
     result: dict[str, str] = {}
@@ -98,7 +114,7 @@ def headers(
     return {
         "Content-Type": "application/json; charset=utf-8",
         "User-Agent": USER_AGENT,
-        "X-FAH-Event-Id": header_value(event.get("id")),
+        "X-FAH-Event-Id": event_id_header(event.get("id")),
         "X-FAH-Event-Type": header_value(event.get("type")),
         "X-FAH-Timestamp": str(timestamp),
         "X-FAH-Delivery-Attempt": str(attempt),

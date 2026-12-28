@@ -17,6 +17,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +33,13 @@ HEALTHCHECK_TIMEOUT_SECONDS = 5.0
 PROCESS_REAP_TIMEOUT_SECONDS = 5.0
 # Код выхода entrypoint: consume вернул False (событие не доставлено, не ошибка).
 EXIT_SKIPPED = 3
+
+# Предел захвата stdout/stderr одного entrypoint (символов на поток): модуль
+# не может заставить шину держать в памяти гигабайты вывода. Хвост сверх
+# лимита вычитывается и выбрасывается, к результату добавляется маркер.
+MAX_OUTPUT_CHARS = 1024 * 1024
+TRUNCATED_MARKER = "[truncated]"
+_READ_CHUNK_CHARS = 65536
 
 # Базовые переменные рантайма: без них не работает python/subprocess, и они
 # не содержат секретов. Всё остальное из environ родителя модулю не передаётся.
@@ -144,6 +154,72 @@ def _kill_process_group(process: subprocess.Popen[str], pgid: int | None) -> Non
         pass
 
 
+def _write_stdin(process: "subprocess.Popen[str]", payload: str) -> None:
+    """Записать событие в stdin и закрыть его; ошибка (модуль вышел раньше) не важна."""
+    try:
+        if process.stdin is not None:
+            process.stdin.write(payload)
+            process.stdin.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _start_readers(
+    process: "subprocess.Popen[str]",
+) -> tuple[list[threading.Thread], dict[str, list[str]], dict[str, bool]]:
+    """Запустить потоки чтения stdout/stderr с ограничением буфера.
+
+    Вывод сверх ``MAX_OUTPUT_CHARS`` на поток вычитывается и выбрасывается:
+    pipe обязан дойти до EOF, иначе модуль заблокируется на записи, а статус
+    определяется только завершением процесса и закрытием pipe.
+    """
+    buffers: dict[str, list[str]] = {"stdout": [], "stderr": []}
+    sizes = {"stdout": 0, "stderr": 0}
+    exceeded = {"stdout": False, "stderr": False}
+    lock = threading.Lock()
+
+    def pump(name: str, stream: Any) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(_READ_CHUNK_CHARS)
+                if not chunk:
+                    break
+                with lock:
+                    room = MAX_OUTPUT_CHARS - sizes[name]
+                    if room > 0:
+                        kept = chunk[:room]
+                        buffers[name].append(kept)
+                        sizes[name] += len(kept)
+                    if len(chunk) > max(room, 0):
+                        exceeded[name] = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    readers = [
+        threading.Thread(target=pump, args=("stdout", process.stdout), daemon=True),
+        threading.Thread(target=pump, args=("stderr", process.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    return readers, buffers, exceeded
+
+
+def _output_text(name: str, buffers: dict[str, list[str]], exceeded: dict[str, bool]) -> str:
+    text = "".join(buffers[name])
+    if exceeded[name]:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += TRUNCATED_MARKER
+    return text
+
+
 def run_entrypoint(
     module: Any,
     module_dir: str | Path,
@@ -155,9 +231,12 @@ def run_entrypoint(
     """Запустить entrypoint-файл в изолированном процессе, событие — в stdin.
 
     stdout/stderr читаются до EOF: если entrypoint вышел 0, но оставил
-    ребёнка с унаследованным pipe, ``communicate()`` ждёт до таймаута, статус
-    будет ``timeout`` (не ``delivered``), а группа процессов убита. Пока
-    потомок может писать в вывод, доставку нельзя считать завершённой.
+    ребёнка с унаследованным pipe, чтение ждёт до таймаута, статус будет
+    ``timeout`` (не ``delivered``), а группа процессов убита. Пока потомок
+    может писать в вывод, доставку нельзя считать завершённой.
+
+    В памяти держится не больше ``MAX_OUTPUT_CHARS`` символов на поток;
+    остальное вычитывается и выбрасывается с маркером ``[truncated]``.
     """
     if timeout is None:
         timeout = DISPATCH_TIMEOUT_SECONDS
@@ -182,16 +261,32 @@ def run_entrypoint(
     except (OSError, ValueError):
         return RunResult("error")
     # start_new_session=True (POSIX) делает лидера сессии и группы её pid.
-    # Запоминаем группу сразу: после таймаута communicate() лидер может быть
-    # уже reap'нут, и getpgid(pid) больше не ответит (F1).
+    # Запоминаем группу сразу: после таймаута лидер может быть уже reap'нут,
+    # и getpgid(pid) больше не ответит (F1).
     pgid = process.pid if os.name == "posix" else None
+    deadline = time.monotonic() + float(timeout)
+    readers: list[threading.Thread] = []
+    buffers: dict[str, list[str]] = {"stdout": [], "stderr": []}
+    exceeded = {"stdout": False, "stderr": False}
     with process:
         try:
-            stdout, stderr = process.communicate(
-                input=json.dumps(dict(event), ensure_ascii=False), timeout=timeout
+            writer = threading.Thread(
+                target=_write_stdin,
+                args=(process, json.dumps(dict(event), ensure_ascii=False)),
+                daemon=True,
             )
+            writer.start()
+            readers, buffers, exceeded = _start_readers(process)
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            for reader in readers:
+                reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if any(reader.is_alive() for reader in readers):
+                raise subprocess.TimeoutExpired([str(entrypoint)], timeout)
+            writer.join(timeout=PROCESS_REAP_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             _kill_process_group(process, pgid)
+            for reader in readers:
+                reader.join(timeout=PROCESS_REAP_TIMEOUT_SECONDS)
             return RunResult("timeout")
         except (OSError, ValueError):
             _kill_process_group(process, pgid)
@@ -200,21 +295,34 @@ def run_entrypoint(
             # Ctrl-C/SystemExit: сначала убираем дерево модуля, потом пробрасываем.
             _kill_process_group(process, pgid)
             raise
+    stdout = _output_text("stdout", buffers, exceeded)
+    stderr = _output_text("stderr", buffers, exceeded)
     if process.returncode == 0:
         status = "delivered"
     elif process.returncode == EXIT_SKIPPED:
         status = "skipped"
     else:
         status = "error"
-    return RunResult(status, stdout or "", stderr or "")
+    return RunResult(status, stdout, stderr)
 
 
 def _http_healthy(target: Mapping[str, Any]) -> bool:
+    expect = int(target.get("expect_status", 200))
     request = urllib.request.Request(str(target["url"]), method="GET")
-    with urllib.request.urlopen(
-        request, timeout=float(target.get("timeout_seconds", HEALTHCHECK_TIMEOUT_SECONDS))
-    ) as response:
-        return int(response.status) == int(target.get("expect_status", 200))
+    try:
+        with urllib.request.urlopen(
+            request, timeout=float(target.get("timeout_seconds", HEALTHCHECK_TIMEOUT_SECONDS))
+        ) as response:
+            return int(response.status) == expect
+    except urllib.error.HTTPError as exc:
+        # Не-2xx (например 404 при expect_status=404) urlopen поднимает
+        # HTTPError; это валидный HTTP-ответ, статус которого и проверяем.
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return int(code) == expect
 
 
 def _tcp_healthy(target: Mapping[str, Any]) -> bool:

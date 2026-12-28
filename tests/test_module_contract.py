@@ -65,6 +65,51 @@ class TemplateModuleTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
         self.assertIn("invalid event JSON", completed.stderr)
 
+    def test_template_entrypoint_skips_empty_stdin(self) -> None:
+        # Пустой stdin — нет события: не delivered (exit 0), а skip (exit 3).
+        completed = subprocess.run(
+            [sys.executable, "module.py"],
+            cwd=TEMPLATE,
+            input="",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 3)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("no event on stdin", completed.stderr)
+
+    def test_template_entrypoint_huge_int_and_deep_json_are_errors_not_tracebacks(self) -> None:
+        huge_int = "1" + "0" * 10000
+        deep = '{"a":' * 120000 + "1" + "}" * 120000
+        for payload in (huge_int, deep):
+            with self.subTest(payload=payload[:20]):
+                completed = subprocess.run(
+                    [sys.executable, "module.py"],
+                    cwd=TEMPLATE,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 2)
+                self.assertNotIn("Traceback", completed.stderr)
+                self.assertIn("invalid event JSON", completed.stderr)
+
+    def test_template_entrypoint_rejects_oversized_stdin(self) -> None:
+        oversized = '{"title":"' + "x" * (1024 * 1024) + '"}'
+        completed = subprocess.run(
+            [sys.executable, "module.py"],
+            cwd=TEMPLATE,
+            input=oversized,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("larger than", completed.stderr)
+        self.assertNotIn("Traceback", completed.stderr)
+
     def test_template_is_not_registered_in_the_live_registry(self) -> None:
         document = json.loads((ROOT / "modules.json").read_text(encoding="utf-8"))
         manifests = [entry.get("manifest", "module.yml") for entry in document["modules"]]

@@ -192,6 +192,58 @@ class RunEntrypointTests(unittest.TestCase):
         self.assertEqual(result.status, "error")
         self.assertIn("err", result.stderr)
 
+    def test_run_entrypoint_normal_output_is_byte_exact(self) -> None:
+        self._write_script(
+            "run.py",
+            "import sys\n"
+            "sys.stdout.write('out-' + 'x' * 1000 + '-end')\n"
+            "sys.stderr.write('err-' + 'y' * 10 + '-end')\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(result.stdout, "out-" + "x" * 1000 + "-end")
+        self.assertEqual(result.stderr, "err-" + "y" * 10 + "-end")
+        self.assertNotIn(executor.TRUNCATED_MARKER, result.stdout)
+        self.assertNotIn(executor.TRUNCATED_MARKER, result.stderr)
+
+    def test_run_entrypoint_bounds_huge_output(self) -> None:
+        # Модуль пишет 2 MiB: шина держит в памяти не больше 1 MiB на поток
+        # и помечает усечение, но статус остаётся delivered.
+        self.assertEqual(executor.MAX_OUTPUT_CHARS, 1024 * 1024)
+        self._write_script(
+            "run.py",
+            "import sys\n"
+            "chunk = 'a' * 65536\n"
+            "for _ in range(32):\n"
+            "    sys.stdout.write(chunk)\n"
+            "sys.stdout.flush()\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        self.assertEqual(result.status, "delivered")
+        self.assertLessEqual(len(result.stdout), 1024 * 1024 + 128)
+        self.assertTrue(result.stdout.startswith("a" * 1024))
+        self.assertTrue(result.stdout.rstrip().endswith(executor.TRUNCATED_MARKER))
+        self.assertEqual(result.stderr, "")
+
+    def test_run_entrypoint_bounds_huge_stderr(self) -> None:
+        self._write_script(
+            "run.py",
+            "import sys\n"
+            "chunk = 'b' * 65536\n"
+            "for _ in range(32):\n"
+            "    sys.stderr.write(chunk)\n"
+            "sys.stderr.flush()\n",
+        )
+        module = _make_module()
+        result = executor.run_entrypoint(module, self.module_dir, {"type": "x"})
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(result.stdout, "")
+        self.assertLessEqual(len(result.stderr), 1024 * 1024 + 128)
+        self.assertTrue(result.stderr.startswith("b" * 1024))
+        self.assertTrue(result.stderr.rstrip().endswith(executor.TRUNCATED_MARKER))
+
     def test_run_entrypoint_timeout_returns_timeout(self) -> None:
         self._write_script("run.py", "import time\ntime.sleep(5)\n")
         module = _make_module()
@@ -268,18 +320,18 @@ class RunEntrypointTests(unittest.TestCase):
             "os._exit(0)\n",
         )
         module = _make_module()
-        real_communicate = subprocess.Popen.communicate
+        real_wait = subprocess.Popen.wait
 
-        def communicate_polling_on_timeout(process: subprocess.Popen, *args, **kwargs):
+        def wait_polling_on_timeout(process: subprocess.Popen, *args, **kwargs):
             try:
-                return real_communicate(process, *args, **kwargs)
+                return real_wait(process, *args, **kwargs)
             except subprocess.TimeoutExpired:
                 # Воспроизводим F1 детерминированно: лидер reap'нут до kill.
                 process.poll()
                 raise
 
         with mock.patch.object(
-            subprocess.Popen, "communicate", communicate_polling_on_timeout
+            subprocess.Popen, "wait", wait_polling_on_timeout
         ):
             result = executor.run_entrypoint(module, self.module_dir, {"type": "x"}, timeout=1.0)
         self.assertEqual(result.status, "timeout")
@@ -324,7 +376,7 @@ class RunEntrypointTests(unittest.TestCase):
         module = _make_module()
         real_kill = executor._kill_process_group
         with mock.patch.object(
-            subprocess.Popen, "communicate", side_effect=KeyboardInterrupt
+            executor, "_start_readers", side_effect=KeyboardInterrupt
         ), mock.patch(
             "fah_connection.executor._kill_process_group", wraps=real_kill
         ) as mock_kill:
@@ -369,6 +421,51 @@ class CheckHealthTests(unittest.TestCase):
         custom_resp.status = 204
         with mock.patch("fah_connection.executor.urllib.request.urlopen", return_value=custom_resp):
             self.assertTrue(executor.check_health(custom_module, self.module_dir))
+
+    def test_check_health_http_non_2xx_matches_expect_status(self) -> None:
+        # Манифест разрешает expect_status 100..599; urlopen на 404/503
+        # поднимает HTTPError, и healthcheck обязан сравнить его код.
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/404":
+                    self.send_response(404)
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            expect_404 = _make_module(
+                healthcheck={"type": "http", "url": f"{base}/404", "expect_status": 404}
+            )
+            expect_200 = _make_module(
+                healthcheck={"type": "http", "url": f"{base}/404", "expect_status": 200}
+            )
+            expect_200_on_200 = _make_module(
+                healthcheck={"type": "http", "url": f"{base}/200", "expect_status": 200}
+            )
+            expect_404_on_200 = _make_module(
+                healthcheck={"type": "http", "url": f"{base}/200", "expect_status": 404}
+            )
+            self.assertTrue(executor.check_health(expect_404, self.module_dir))
+            self.assertFalse(executor.check_health(expect_200, self.module_dir))
+            self.assertTrue(executor.check_health(expect_200_on_200, self.module_dir))
+            self.assertFalse(executor.check_health(expect_404_on_200, self.module_dir))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_check_health_tcp_success_and_failure(self) -> None:
         module = _make_module(

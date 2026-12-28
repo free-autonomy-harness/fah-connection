@@ -252,11 +252,17 @@ class ModuleSourceLoader:
             return None
 
     def _worktree_clean(self, directory: Path) -> bool:
+        # diff-index не видит untracked-файлы: подсаженный evil.py в кэше
+        # остался бы исполняемым (cwd модуля в PYTHONPATH). status --porcelain
+        # с --untracked-files=all считает грязным и tracked-правки, и любые
+        # untracked-файлы, поэтому такой кэш пересоздаётся.
         try:
-            self._git(directory, ["diff-index", "--quiet", "HEAD", "--"])
+            status = self._git(
+                directory, ["status", "--porcelain", "--untracked-files=all"]
+            )
         except ModuleSourceError:
             return False
-        return True
+        return not status.strip()
 
     # --- материализация ----------------------------------------------------
 
