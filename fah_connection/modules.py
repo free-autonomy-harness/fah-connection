@@ -469,6 +469,11 @@ class ModuleRegistry:
             raise RegistryValidationError(
                 f"{registry_path}: invalid registry JSON at line {exc.lineno}, column {exc.colno}"
             ) from exc
+        except RegistryValidationError:
+            # Дубликат ключа от object_pairs_hook (_no_duplicate_json_keys):
+            # RegistryValidationError — подкласс ValueError, поэтому его надо
+            # пробросить раньше общего except ValueError, сохранив сообщение.
+            raise
         except RecursionError as exc:
             # Глубокая вложенность JSON: сырой RecursionError не должен давать
             # traceback вместо RegistryValidationError (fail-closed, как bus).

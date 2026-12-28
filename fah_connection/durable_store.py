@@ -356,13 +356,10 @@ class GitLedger:
 def _parse_ledger(raw: bytes, name: str, label: str) -> tuple[list[str], dict[str, str]]:
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DurableStoreError(
-            f"{label} delivery ledger {name} is not valid JSON: {exc.__class__.__name__}"
-        ) from exc
     except (RecursionError, ValueError) as exc:
-        # Глубокая вложенность (RecursionError) и int > 4300 цифр (ValueError)
-        # не должны выходить сырым traceback мимо DurableStoreError.
+        # Невалидный UTF-8/JSON (UnicodeDecodeError/JSONDecodeError — подклассы
+        # ValueError), глубокая вложенность (RecursionError) и int > 4300 цифр
+        # (ValueError) не должны выходить сырым traceback мимо DurableStoreError.
         raise DurableStoreError(
             f"{label} delivery ledger {name} is not valid JSON: {exc.__class__.__name__}"
         ) from exc

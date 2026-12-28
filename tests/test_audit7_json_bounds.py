@@ -36,6 +36,12 @@ class RegistryJsonBoundsTest(unittest.TestCase):
         with self.assertRaises(RegistryValidationError):
             self._load(raw)
 
+    def test_duplicate_key_keeps_diagnostic_message(self) -> None:
+        raw = b'{"version": 1, "modules": {}, "modules": {}}'
+        with self.assertRaises(RegistryValidationError) as ctx:
+            self._load(raw)
+        self.assertIn("дубликат JSON-ключа", str(ctx.exception))
+
 
 class LedgerJsonBoundsTest(unittest.TestCase):
     def test_incoming_huge_int_is_durable_store_error(self) -> None:
