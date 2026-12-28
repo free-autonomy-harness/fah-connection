@@ -16,7 +16,7 @@ from fah_connection.errors import RegistryValidationError
 from fah_connection.modules import ModuleRegistry
 
 NAME = "a" * 64 + ".json"
-DEEP = b"[" * 3000 + b"]" * 3000
+DEEP = b"[" * 100_000 + b"]" * 100_000
 
 
 class RegistryJsonBoundsTest(unittest.TestCase):
