@@ -174,6 +174,32 @@ class SignatureTest(unittest.TestCase):
         self.assertEqual(signing.header_value("тест"), "????")
         self.assertLessEqual(len(signing.header_value("x" * 1000)), 200)
 
+    def test_long_event_ids_stay_distinct_and_header_safe(self) -> None:
+        # Обрезание длинного id до 200 склеивало разные id в один заголовок и
+        # ломало dedup получателя; суффикс-хэш сохраняет различимость.
+        prefix = "e" * 250
+        first = signing.event_id_header(prefix + "-one")
+        second = signing.event_id_header(prefix + "-two")
+        self.assertNotEqual(first, second)
+        for value in (first, second):
+            self.assertLessEqual(len(value), 200)
+            self.assertRegex(value, r"^[\x20-\x7e]+$")
+            self.assertNotIn("\r", value)
+            self.assertNotIn("\n", value)
+        # Один и тот же id на всех retry даёт тот же заголовок.
+        self.assertEqual(first, signing.event_id_header(prefix + "-one"))
+        body = b'{"x":1}'
+        headers = signing.headers({"id": prefix + "-one"}, SECRET, TIMESTAMP, body, attempt=1)
+        self.assertEqual(headers["X-FAH-Event-Id"], first)
+        # Длинный id с CR/LF тоже не ломает заголовок (невалидные символы
+        # заменяются до хэширования, суффикс считается по санитизированному).
+        unsafe_one = signing.event_id_header("bad\r\n" + "x" * 300)
+        unsafe_two = signing.event_id_header("bad\r\n" + "x" * 300)
+        self.assertEqual(unsafe_one, unsafe_two)
+        self.assertNotIn("\r", unsafe_one)
+        self.assertNotIn("\n", unsafe_one)
+        self.assertLessEqual(len(unsafe_one), 200)
+
 
 class RetryTest(unittest.TestCase):
     def test_success_on_first_attempt(self) -> None:

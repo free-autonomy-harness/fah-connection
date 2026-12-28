@@ -14,6 +14,8 @@ import sys
 EXIT_DELIVERED = 0
 EXIT_ERROR = 2
 EXIT_SKIPPED = 3
+# Вход ограничен 1 MiB: без лимита модуль может читать stdin бесконечно.
+MAX_INPUT_BYTES = 1024 * 1024
 
 
 def consume(event: dict) -> bool:
@@ -27,15 +29,39 @@ def healthcheck() -> bool:
     return True
 
 
+def read_event_stdin(limit: int = MAX_INPUT_BYTES) -> str:
+    """Прочитать stdin не больше ``limit`` байт; превышение — ValueError."""
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is not None:
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"event JSON larger than {limit} bytes")
+        return raw.decode("utf-8", errors="replace")
+    raw_text = sys.stdin.read(limit + 1)  # pragma: no cover - только для StringIO
+    if len(raw_text) > limit:
+        raise ValueError(f"event JSON larger than {limit} bytes")
+    return raw_text
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if "--healthcheck" in args:
         return EXIT_DELIVERED if healthcheck() else 1
-    raw = sys.stdin.read()
     try:
-        event = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError as exc:
-        print(f"invalid event JSON: {exc}", file=sys.stderr)
+        raw = read_event_stdin()
+    except ValueError as exc:
+        print(f"invalid event stdin: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if not raw.strip():
+        # Пустой stdin — события нет: это не доставка (контракт: exit 3).
+        print("no event on stdin", file=sys.stderr)
+        return EXIT_SKIPPED
+    try:
+        event = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError и огромные int (лимит цифр),
+        # RecursionError — глубоко вложенный JSON.
+        print(f"invalid event JSON: {type(exc).__name__}", file=sys.stderr)
         return EXIT_ERROR
     if not isinstance(event, dict):
         print("event must be a JSON object", file=sys.stderr)

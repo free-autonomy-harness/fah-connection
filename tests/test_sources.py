@@ -79,6 +79,21 @@ class SourceLoaderTest(unittest.TestCase):
             (reloaded.directory / "run.py").read_text(encoding="utf-8"), "print('one')\n"
         )
 
+    def test_untracked_file_in_cache_is_discarded(self) -> None:
+        # diff-index не видит untracked-файлы: подсаженный evil.py (cwd модуля
+        # в PYTHONPATH) пережил бы переиспользование кэша. status --porcelain
+        # обязан считать такой кэш грязным и пересоздать его.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        evil = source.directory / "evil.py"
+        evil.write_text("print('pwned')\n", encoding="utf-8")
+        self.assertTrue(evil.exists())
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertFalse((reloaded.directory / "evil.py").exists())
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"), "print('one')\n"
+        )
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one)
+
     def test_missing_pin_is_fail_closed(self) -> None:
         with self.assertRaises(ModuleSourceError) as caught:
             self.loader.materialize("test/sample", "0" * 40)
