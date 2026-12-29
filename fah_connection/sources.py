@@ -26,6 +26,7 @@ import fcntl
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -68,7 +69,13 @@ CONFIG_MAX_BYTES = 1024 * 1024
 #   core.attributesfile — внешний файл атрибутов с filter=/diff=;
 #   core.worktree — увод git в чужой рабочий каталог;
 #   core.fsmonitor / core.hookspath — исполнение хуков (в env git лежит
-#     GIT_CONFIG_VALUE_0 с fetch-токеном).
+#     GIT_CONFIG_VALUE_0 с fetch-токеном);
+#   extensions.worktreeconfig — включает чтение .git/config.worktree, который
+#     `git config --file .git/config` не видит (обходит скан .git/config):
+#     туда можно положить filter.*.clean=<hook> и получить исполнение кода;
+#   diff.external / core.sshcommand / core.editor / credential.helper —
+#     нашими командами не исполняются (--no-ext-diff есть, ssh/editor/credential
+#     не зовутся), но дешёвая fail-closed страховка от будущих вызовов git.
 # core.autocrlf/core.eol/core.safecrlf код не исполняют (только переводы
 # строк) и не запрещаются; git diff --no-textconv не зовёт external diff.
 _DANGEROUS_CONFIG_PREFIXES = (
@@ -79,12 +86,22 @@ _DANGEROUS_CONFIG_PREFIXES = (
     "core.worktree",
     "core.fsmonitor",
     "core.hookspath",
+    "extensions.worktreeconfig",
+    "diff.external",
+    "core.sshcommand",
+    "core.editor",
+    "credential.helper",
 )
 _RAW_CONFIG_SECTION_RE = re.compile(
     r"(?im)^\s*\[\s*(?:filter|include|includeif)(?:\s|\]|\")"
 )
 _RAW_CONFIG_KEY_RE = re.compile(
-    r"(?im)^\s*(?:attributesfile|worktree|fsmonitor|hookspath)\s*="
+    r"(?im)^\s*(?:attributesfile|worktree|fsmonitor|hookspath|worktreeconfig"
+    r"|sshcommand|editor|helper|external)\s*="
+)
+# Секция [extensions] с worktreeconfig (в т.ч. в многострочной секции).
+_RAW_CONFIG_EXTENSIONS_RE = re.compile(
+    r"(?ims)^\s*\[\s*extensions\s*\][^\[]*?^\s*worktreeconfig\s*="
 )
 
 
@@ -299,44 +316,57 @@ class ModuleSourceLoader:
         except ModuleSourceError:
             return None
 
-    def _local_config_safe(self, directory: Path) -> bool:
-        """Локальный .git/config кэша не содержит опасных секций/ключей.
+    @staticmethod
+    def _read_regular_file(path: Path) -> bytes | None:
+        """Прочитать обычный файл без гонок: O_NOFOLLOW|O_NONBLOCK + fstat.
 
-        Читается как обычный файл (без симлинков, с лимитом размера), парсится
-        без include-раскрытия: ``git config --file ... --no-includes --list -z``
-        возвращает пары ``key\\nvalue\\0``; нам нужны только имена ключей
-        (берём часть до первого ``\\n``). Любой матч префиксов
-        ``_DANGEROUS_CONFIG_PREFIXES`` (filter.*, include.*, includeIf.*,
-        core.attributesFile/core.worktree/core.fsmonitor/core.hooksPath) —
-        кэш недоверенный (fail-closed). Проверка идёт ДО любого чтения
-        worktree/diff в кэше.
+        Никаких решений по ``os.path.isfile``/``lstat`` до open: проверка
+        ``S_ISREG`` идёт по fstat уже открытого fd (FIFO не повесит open
+        благодаря O_NONBLOCK; symlink отвергнет O_NOFOLLOW). Лимит размера —
+        по fstat и по фактически прочитанным байтам. None = отказ.
         """
-        config_path = directory / ".git" / "config"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            info = os.lstat(config_path)
+            fd = os.open(path, flags)
         except OSError:
-            return False
-        if not os.path.isfile(config_path) or os.path.islink(config_path):
-            return False
-        if info.st_size > CONFIG_MAX_BYTES:
-            return False
+            return None
         try:
-            # O_NOFOLLOW против подмены между lstat и open; читаем только
-            # обычный файл.
-            fd = os.open(config_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if info.st_size > CONFIG_MAX_BYTES:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while total <= CONFIG_MAX_BYTES:
+                chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > CONFIG_MAX_BYTES:
+                return None
+            return b"".join(chunks)
         except OSError:
-            return False
-        try:
-            data = os.read(fd, CONFIG_MAX_BYTES + 1)
+            return None
         finally:
             os.close(fd)
-        if len(data) > CONFIG_MAX_BYTES:
+
+    def _config_file_safe(self, directory: Path, config_path: Path) -> bool:
+        """Проверить один конфиг-файл кэша (без include, fail-closed)."""
+        data = self._read_regular_file(config_path)
+        if data is None:
             return False
         # Текстовая страховка поверх парсера git (fail-closed): секции
-        # [filter ...]/[include]/[includeIf ...] и ключи attributesfile/
-        # worktree/fsmonitor/hooksPath в любом регистре/пробелах.
+        # [filter ...]/[include]/[includeIf ...], [extensions] с
+        # worktreeconfig и ключи attributesfile/worktree/fsmonitor/hooksPath/
+        # sshCommand/editor/helper/external в любом регистре/пробелах.
         text = data.decode("utf-8", errors="replace")
-        if _RAW_CONFIG_SECTION_RE.search(text) or _RAW_CONFIG_KEY_RE.search(text):
+        if (
+            _RAW_CONFIG_SECTION_RE.search(text)
+            or _RAW_CONFIG_KEY_RE.search(text)
+            or _RAW_CONFIG_EXTENSIONS_RE.search(text)
+        ):
             return False
         try:
             # --file не читает includes; --no-includes дублирует явно.
@@ -355,6 +385,35 @@ class ModuleSourceLoader:
             if not key:
                 return False
             if any(key.startswith(prefix) for prefix in _DANGEROUS_CONFIG_PREFIXES):
+                return False
+        return True
+
+    def _local_config_safe(self, directory: Path) -> bool:
+        """Локальный .git/config кэша (и .git/config.worktree) безопасен.
+
+        Читается как обычный файл (O_NOFOLLOW|O_NONBLOCK + fstat S_ISREG,
+        лимит размера), парсится без include-раскрытия:
+        ``git config --file ... --no-includes --list -z`` возвращает пары
+        ``key\\nvalue\\0``; нам нужны только имена ключей (часть до первого
+        ``\\n``). Любой матч префиксов ``_DANGEROUS_CONFIG_PREFIXES`` —
+        кэш недоверенный (fail-closed).
+
+        .git/config.worktree: при ``[extensions] worktreeConfig = true`` git
+        читает его КАК ЧАСТЬ локального конфига (``--file .git/config`` его не
+        видит), поэтому ``extensions.worktreeconfig`` сам по себе запрещён, а
+        существующий .git/config.worktree проверяется тем же способом
+        (symlink/FIFO/не-файл -> False). Проверка идёт ДО любого чтения
+        worktree/diff в кэше.
+        """
+        git_dir = directory / ".git"
+        if not self._config_file_safe(directory, git_dir / "config"):
+            return False
+        worktree_config = git_dir / "config.worktree"
+        if os.path.lexists(worktree_config):
+            # Файл есть — проверяем и требуем безопасность (fail-closed даже
+            # без extensions.worktreeConfig: git его тогда не читает, но
+            # наличие такого файла в кэше уже подозрительно).
+            if not self._config_file_safe(directory, worktree_config):
                 return False
         return True
 

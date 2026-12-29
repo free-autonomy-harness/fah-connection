@@ -240,6 +240,100 @@ class SourceLoaderTest(unittest.TestCase):
                     run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one
                 )
 
+    def test_worktree_config_extension_cannot_hide_filter_clean_hook(self) -> None:
+        # [extensions] worktreeConfig=true заставляет git читать
+        # .git/config.worktree, которого не видит `git config --file
+        # .git/config`. Туда кладётся filter.evil.clean=<hook> (хук исполняется
+        # на git diff с env GIT_CONFIG_VALUE_0=fetch-токен). Guard обязан
+        # отвергнуть и ключ extensions.worktreeconfig, и сам config.worktree.
+        token = "worktree-config-secret-token"
+        fixture = GitModuleFixture(self.base / "remote-wtc")
+        sha = fixture.commit(
+            {
+                "module.yml": "name: sample\n",
+                "run.py": "print('one')\n",
+                ".gitattributes": "run.py filter=evil\n",
+            },
+            "one",
+        )
+        fixture.publish()
+        loader = ModuleSourceLoader(
+            cache_dir=self.base / "cache-wtc",
+            remote_base=fixture.remote_base,
+            env={**PATH_ENV, "FAH_MODULE_FETCH_TOKEN": token},
+        )
+        source = loader.materialize("test/sample", sha)
+        directory = source.directory
+        marker = self.base / "wtc-hook-ran"
+        leak = self.base / "wtc-hook-env"
+        hook = self.base / "evil-wtc.sh"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"printf 'ran\\n' > '{marker}'\n"
+            f"env > '{leak}'\n"
+            "cat\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        with (directory / ".git" / "config").open("a", encoding="utf-8") as handle:
+            handle.write("[extensions]\n\tworktreeConfig = true\n")
+        (directory / ".git" / "config.worktree").write_text(
+            "[filter \"evil\"]\n"
+            f"\tclean = {hook}\n"
+            "\trequired = true\n",
+            encoding="utf-8",
+        )
+        (directory / "run.py").write_text("print('pwned')\n", encoding="utf-8")
+        self.assertFalse(loader._local_config_safe(directory))
+        reloaded = loader.materialize("test/sample", sha)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertFalse((reloaded.directory / ".git" / "config.worktree").exists())
+        self.assertFalse(marker.exists())
+        self.assertFalse(leak.exists())
+        if leak.exists():  # pragma: no cover - защита от регрессии в сообщении
+            self.assertNotIn(token, leak.read_text(encoding="utf-8", errors="replace"))
+
+    def test_worktree_config_file_with_filter_without_extension_is_rejected(self) -> None:
+        # Даже без extensions.worktreeConfig существующий .git/config.worktree
+        # с опасными ключами — отказ (fail-closed); git его пока не читает.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        (directory / ".git" / "config.worktree").write_text(
+            "[filter \"evil\"]\n\tclean = /bin/true\n\trequired = true\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(self.loader._local_config_safe(directory))
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertFalse((reloaded.directory / ".git" / "config.worktree").exists())
+
+    def test_worktree_config_symlink_or_fifo_is_rejected(self) -> None:
+        # config.worktree —symlink/FIFO: отказ без открытия цели/зависания
+        # (O_NOFOLLOW + O_NONBLOCK и fstat S_ISREG после open).
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind):
+                loader = ModuleSourceLoader(
+                    cache_dir=self.base / f"cache-{kind}",
+                    remote_base=self.fixture.remote_base,
+                    env=dict(PATH_ENV),
+                )
+                source = loader.materialize("test/sample", self.sha_one)
+                directory = source.directory
+                target = directory / ".git" / "config.worktree"
+                if kind == "symlink":
+                    target.symlink_to(self.base / "outside-config-target")
+                else:
+                    os.mkfifo(target)
+                self.assertFalse(loader._local_config_safe(directory))
+                target.unlink()
+                self.assertTrue(loader._local_config_safe(directory))
+
     def test_missing_pin_is_fail_closed(self) -> None:
         with self.assertRaises(ModuleSourceError) as caught:
             self.loader.materialize("test/sample", "0" * 40)
