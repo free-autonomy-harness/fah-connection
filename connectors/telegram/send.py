@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 from fah_connection.bus import EventBus  # noqa: E402
 from fah_connection.event_store import EventStoreError, EventValidationError  # noqa: E402
+from fah_connection.stdio import read_event_stdin  # noqa: E402
 
 API = "https://api.telegram.org"
 TIMEOUT = 15
@@ -151,12 +152,14 @@ EXIT_SKIPPED = 3
 
 
 def read_stdin_event() -> dict | None:
-    """Событие от шины (JSON в stdin); в терминале/пустом stdin — None."""
+    """Событие от шины (JSON в stdin); в терминале/пустом stdin — None.
+
+    Размер stdin ограничен (fail-closed): превышение -> StdinEventTooLarge
+    (подкласс ValueError), существующие обработчики ловят его как есть.
+    """
 
     stream = sys.stdin
-    if stream is None or stream.isatty():
-        return None
-    raw = stream.read().strip()
+    raw = read_event_stdin(stream)
     if not raw:
         return None
     event = json.loads(raw)

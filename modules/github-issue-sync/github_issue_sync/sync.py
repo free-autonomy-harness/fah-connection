@@ -29,6 +29,7 @@ for _path in (_MODULE_DIR, _BUS_ROOT):
         sys.path.insert(0, str(_path))
 
 from fah_connection.event_store import redact_text  # noqa: E402
+from fah_connection.stdio import read_event_stdin  # noqa: E402
 
 from github_issue_sync import github, render  # noqa: E402
 
@@ -94,10 +95,12 @@ def _fail(text: str, *, token: str = "") -> None:
 
 
 def read_event(stream: TextIO | None) -> dict[str, Any] | None:
-    """Пустой stdin/terminal -> None (skip); не-JSON/не-объект -> ValueError."""
-    if stream is None or stream.isatty():
-        return None
-    raw = stream.read().strip()
+    """Пустой stdin/terminal -> None (skip); не-JSON/не-объект -> ValueError.
+
+    Размер stdin ограничен (fail-closed): превышение -> StdinEventTooLarge
+    (подкласс ValueError), поэтому существующие обработчики ловят его как есть.
+    """
+    raw = read_event_stdin(stream)
     if not raw:
         return None
     event = json.loads(raw)
