@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
@@ -34,7 +35,23 @@ def md_escape(value: object) -> str:
 
 
 def _utc(epoch: float, pattern: str) -> str:
-    return datetime.fromtimestamp(float(epoch), timezone.utc).strftime(pattern)
+    """UTC-метка из epoch; NaN/Inf/выход за диапазон - ValueError.
+
+    Подсаженный state мог сохранить ``window_started`` как NaN/Infinity/
+    огромное число: ``datetime.fromtimestamp`` падает ValueError/OverflowError,
+    который ``consume`` не ловил (traceback вместо skip). Явный ValueError -
+    контрактная ошибка рендера, её ``consume`` обрабатывает fail-closed.
+    """
+    try:
+        value = float(epoch)
+    except (TypeError, ValueError):
+        raise ValueError("timestamp is not a number") from None
+    if not math.isfinite(value):
+        raise ValueError("timestamp is not finite")
+    try:
+        return datetime.fromtimestamp(value, timezone.utc).strftime(pattern)
+    except (OverflowError, OSError, ValueError):
+        raise ValueError("timestamp out of range") from None
 
 
 def _plural_events(count: int) -> str:
@@ -102,6 +119,10 @@ def render_digest(
 
 
 ELLIPSIS = "…"
+# Telegram считает длину сообщения в UTF-16 code units (как JS), а не в code
+# points: эмодзи вне BMP занимает 2 units. Лимит MAX_TEXT_LENGTH=3900 в
+# code points пропускал бы 3900 эмодзи = 7800 units -> 400 message too long.
+UTF16_UNITS = "utf-16-le"
 _TOGGLE_MARKERS = frozenset("*_~`")
 _OPENERS = {"[": "]", "(": ")"}
 _CLOSERS = {closer: opener for opener, closer in _OPENERS.items()}
@@ -165,18 +186,44 @@ def _balance_markup(text: str) -> str:
     return "".join(chunk for position, chunk in enumerate(chunks) if position not in dropped)
 
 
-def _truncate(text: str, limit: int) -> str:
-    """Обрезка до limit символов с '…' по границе строки/слова.
+def utf16_units(text: str) -> int:
+    """Длина строки в UTF-16 code units (метрика лимита Telegram)."""
+    return len(text.encode(UTF16_UNITS, "surrogatepass")) // 2
 
-    Результат остаётся валидным MarkdownV2: висячий escape-слэш и непарные
-    маркеры снимаются, чтобы Telegram не ответил 400 "can't parse entities"
-    и дайджест не ретраился вечно.
+
+def _prefix_within_utf16(text: str, budget: int) -> str:
+    """Наибольший префикс по code points, чьи UTF-16 units ≤ budget."""
+    if budget <= 0:
+        return ""
+    total = 0
+    end = 0
+    for index, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if total + width > budget:
+            break
+        total += width
+        end = index + 1
+    return text[:end]
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Обрезка до limit UTF-16 units с '…' по границе строки/слова.
+
+    Лимит считается в UTF-16 units (эмодзи = 2), режется строка по code
+    points, чтобы Telegram не получил сообщение длиннее лимита и не отвечал
+    400 "message is too long" с бесконечным retry. Результат остаётся
+    валидным MarkdownV2: висячий escape-слэш и непарные маркеры снимаются,
+    чтобы Telegram не ответил 400 "can't parse entities".
     """
     if limit <= 0:
         return ""
-    if len(text) <= limit:
+    if utf16_units(text) <= limit:
         return text
-    cut = _cut_at_boundary(text, limit - 1).rstrip()
+    if limit == 1:
+        return ELLIPSIS
+    # Оставляем 1 unit под '…' (U+2026, BMP = 1 unit).
+    prefix = _prefix_within_utf16(text, limit - 1)
+    cut = _cut_at_boundary(prefix, len(prefix)).rstrip()
     trailing_backslashes = len(cut) - len(cut.rstrip("\\"))
     if trailing_backslashes % 2:
         # Не оставляем непарный '\': он экранировал бы '…' вместо себя.

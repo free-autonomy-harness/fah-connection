@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -72,12 +74,31 @@ def _log(message: str, token: str, chat_id: str) -> None:
     print(redact_text(f"[telegram-digest] {message}", (token, chat_id)), file=sys.stderr)
 
 
+def _finite_epoch(value: Any, fallback: float) -> float:
+    """Конечный epoch из state; NaN/Infinity/огромные значения - fallback.
+
+    Подсаженный state мог сохранить ``window_started`` как NaN/Infinity
+    (``json.loads`` их принимает), а ``_parse`` в state.py ловит только
+    TypeError/ValueError. ``datetime.fromtimestamp`` на таком значении падает
+    ValueError/OverflowError вне StateError - ``consume`` давал traceback.
+    Здесь значение нормализуется до рендера; сам рендер тоже проверяет.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    try:
+        datetime.fromtimestamp(number, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return fallback
+    return number
+
+
 def should_flush(document: Mapping[str, Any], event_type: str, now: float) -> bool:
     """Ленивые триггеры: конец дня, 20 событий или часовое окно."""
-    try:
-        window_started = float(document.get("window_started", now))
-    except (TypeError, ValueError):
-        window_started = now
+    window_started = _finite_epoch(document.get("window_started", now), now)
     return (
         event_type == "daily_digest"
         or len(document.get("pending", [])) >= FLUSH_EVENTS
@@ -109,6 +130,11 @@ def consume(
     send_digest: Sender = sender or send.send_with_retry
     try:
         with state.locked(chat_id, now=moment) as document:
+            raw_window = document.get("window_started")
+            window_started = _finite_epoch(raw_window, moment)
+            if raw_window != window_started:
+                _log("invalid window_started in state - reset", token, chat_id)
+            document["window_started"] = window_started
             # id шины не ограничен по длине: в state и дедуп он попадает только
             # в нормализованном виде (≤ MAX_FIELD_CHARS, длинные - sha256).
             key = state.short_id(event_key(event))
@@ -125,11 +151,21 @@ def consume(
             if not should_flush(document, event_type, moment):
                 _log("queued", token, chat_id)
                 return True
-            text = render.render_digest(
-                document["pending"],
-                window_started=document["window_started"],
-                now=moment,
-            )
+            try:
+                text = render.render_digest(
+                    document["pending"],
+                    window_started=window_started,
+                    now=moment,
+                )
+            except (ValueError, OverflowError, TypeError) as exc:
+                # Fail-closed: невалидные данные рендера - skip без traceback,
+                # pending сохраняется, дедуп-отметки снимаются как при сбое
+                # отправки, чтобы повторная доставка повторила попытку.
+                for item in document["pending"]:
+                    document["seen"].pop(str(item.get("id") or ""), None)
+                _log(f"digest render failed ({exc.__class__.__name__}) - skip",
+                     token, chat_id)
+                return False
             delivered = send_digest(
                 token,
                 chat_id,

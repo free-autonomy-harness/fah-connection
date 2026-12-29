@@ -4,6 +4,14 @@
 Текст события считается данными, не разметкой: значения схлопываются в одну
 строку, ограничиваются по длине и не могут подменить служебные HTML-комментарии
 (``<!--`` экранируется), поэтому маркер/границы блока всегда наши.
+
+Пользовательские поля (type/title/detail/url/source/run_id) также
+обезвреживаются от GitHub-разметки: ``<``/``>``/``&`` превращаются в HTML-
+сущности (сырой HTML/``<img onerror>`` не исполняется), ``@`` разрывается
+zero-width space (mention-ping ``@org/team`` не срабатывает), ``![``
+обезвреживается (не вставляется картинка), а табуляция/переводы строк
+схлопываются в пробел. Маркер и границы managed-блока формируются отдельно
+и под экранирование не попадают.
 """
 from __future__ import annotations
 
@@ -24,8 +32,10 @@ MAX_FIELD_CHARS = 2000
 MAX_KIND_CHARS = 64
 
 _WHITESPACE = re.compile(r"\s+")
-_COMMENT_OPEN = "<!--"
-_ESCAPED_COMMENT_OPEN = "&lt;!--"
+# Zero-width space разрывает mention-ping `@org/team`, оставаясь невидимым.
+_AT_BREAK = "@\u200b"
+# Порядок важен: `&` первым, иначе экранируем амперсанды своих же сущностей.
+_HTML_ESCAPES = (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"))
 
 
 def marker_key(event: Mapping[str, Any]) -> str:
@@ -43,11 +53,22 @@ def marker_line(key: str) -> str:
 
 
 def one_line(value: Any, limit: int = MAX_FIELD_CHARS) -> str:
-    """Однострочное безопасное представление значения события."""
+    """Однострочное безопасное представление значения события.
+
+    Данные не должны исполняться как GitHub-разметка: HTML-сущности для
+    ``&``/``<``/``>`` (включая ``<!--`` служебных комментариев), разрыв
+    ``@`` zero-width space, обезвреженный image-синтаксис ``![``.
+    Обычный текст без спецсимволов не меняется.
+    """
     if value is None:
         return ""
     text = _WHITESPACE.sub(" ", str(value)).strip()
-    text = text.replace(_COMMENT_OPEN, _ESCAPED_COMMENT_OPEN)
+    for raw, escaped in _HTML_ESCAPES:
+        text = text.replace(raw, escaped)
+    # `![` -> `!` + zero-width space + `[`: markdown image/ссылка не строится.
+    text = text.replace("![", "!\u200b[")
+    # `@` разрывается ZWSP, чтобы `@org/team` не давал mention-ping.
+    text = text.replace("@", _AT_BREAK)
     return text[:limit].strip()
 
 
