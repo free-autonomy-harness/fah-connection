@@ -1,6 +1,7 @@
 """Шина: store-first, изолированный subprocess-модуль, env, дедуп, redaction."""
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import io
 import json
@@ -421,6 +422,221 @@ class EventSourceProbeTest(BusTestCase):
         self.assertEqual(code, 2)
         self.assertIn("valid JSON", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
+
+
+class StdinEventSourceTest(BusTestCase):
+    """'--event -': чтение stdin ограничено, как у файла события.
+
+    Безлимитный sys.stdin.read() позволял исчерпать память одним пайпом;
+    теперь лимит MAX_EVENT_FILE_BYTES действует и на stdin: превышение —
+    fail-closed отказ без эха содержимого, валидный ввод — байт-в-байт
+    прежний.
+    """
+
+    def cli(self, event_argv: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            code = bus_module.main(
+                [
+                    "--event",
+                    *event_argv,
+                    "--store",
+                    str(self.base / "events.jsonl"),
+                    "--registry",
+                    str(self.base / "modules.json"),
+                ]
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def with_stdin_bytes(self, data: bytes):
+        stdin = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")
+        exit_stack = contextlib.ExitStack()
+        exit_stack.enter_context(mock.patch.object(sys, "stdin", stdin))
+        return exit_stack
+
+    def with_stdin_pipe(self, data: bytes):
+        """sys.stdin над РЕАЛЬНЫМ os.pipe(): feeder пишет data и закрывает write-конец.
+
+        В отличие от BytesIO, unbounded read() на живом пайпе материализует
+        весь поток в памяти (~33 MB tracked при 32 MB входе), поэтому
+        tracemalloc-оракул ловит мутант binary.read(MAX+1) -> binary.read().
+        """
+        read_fd, write_fd = os.pipe()
+        stdin = io.TextIOWrapper(os.fdopen(read_fd, "rb"), encoding="utf-8")
+        exit_stack = contextlib.ExitStack()
+        exit_stack.enter_context(mock.patch.object(sys, "stdin", stdin))
+        exit_stack.callback(stdin.close)
+
+        def feed() -> None:
+            try:
+                os.write(write_fd, data)
+            finally:
+                os.close(write_fd)
+
+        feeder = threading.Thread(target=feed)
+        feeder.start()
+        return exit_stack, feeder
+
+    def test_valid_stdin_event_passes_verbatim(self) -> None:
+        self.module("probe")
+        registry_path = self.registry(registry_entry("probe"))
+        raw = json.dumps(dict(EVENT, title="x" * 777, source="daily"))
+        with self.with_stdin_bytes(raw.encode("utf-8")):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(stdout):
+                code = bus_module.main(
+                    [
+                        "--event",
+                        "-",
+                        "--store",
+                        str(self.base / "events.jsonl"),
+                        "--registry",
+                        str(registry_path),
+                    ]
+                )
+        out = stdout.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("appended", out)
+        self.assertIn("probe: delivered", out)
+        stored = self.store.read_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["title"], "x" * 777)
+
+    def test_oversized_stdin_event_is_rejected_without_echo(self) -> None:
+        secret = "SECRET-TOKEN-" + "y" * 40
+        oversized = (
+            '{"type": "daily_digest", "source": "daily", "title": "'
+            + secret
+            + '"}'
+        )
+        self.publish(self.registry(registry_entry("probe")))
+        stdin = io.TextIOWrapper(
+            io.BytesIO(
+                oversized.encode("utf-8")
+                * (bus_module.MAX_EVENT_FILE_BYTES // len(oversized) + 2)
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(sys, "stdin", stdin):
+            code, stdout, stderr = self.cli(["-"])
+        self.assertEqual(code, 2)
+        self.assertIn("larger than", stderr)
+        self.assertNotIn(secret, stderr)
+        self.assertNotIn(secret, stdout)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(stdout)
+        stored = self.store.read_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["title"], "FAH daily")
+
+    def test_oversized_stdin_rejection_does_not_buffer_whole_stream(self) -> None:
+        # Память ограничена лимитом+1, а не размером пайпа: 32 МБ на входе
+        # не должны оказаться в памяти целиком (как у файла события).
+        # BytesIO-версия была vacuous: unbounded BytesIO.read() — zero-copy,
+        # tracemalloc видел peak≈0 и мутант binary.read(MAX+1) -> binary.read()
+        # переживал тест. Реальный os.pipe() материализует unbounded read()
+        # (~33 MB tracked), поэтому оракул ловит мутанта.
+        import tracemalloc
+
+        blob = b'{"type": "daily_digest", "source": "daily", "pad": "' \
+            + b"z" * (32 * 1024 * 1024) + b'"}'
+        self.publish(self.registry(registry_entry("probe")))
+        tracemalloc.start()
+        try:
+            exit_stack, feeder = self.with_stdin_pipe(blob)
+            try:
+                with exit_stack:
+                    code, _, stderr = self.cli(["-"])
+            finally:
+                feeder.join(timeout=10)
+                self.assertFalse(feeder.is_alive())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(code, 2)
+        self.assertIn("larger than", stderr)
+        # Bounded-код останавливается на MAX+1 байте (~1 MB tracked).
+        # На живом пайпе unbounded read() мутанта материализовал бы весь
+        # 33 MB поток и упал бы в этот ассерт (BytesIO такой мутант
+        # переживала: zero-copy read() не трекался tracemalloc'ом).
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_stdin_event_at_exact_limit_passes_and_one_over_fails(self) -> None:
+        # Граница: ровно 1 MiB валидных байтов проходит, 1 MiB + 1 — отказ.
+        raw = '{"type": "daily_digest", "source": "daily", "title": "'
+        padding = (
+            bus_module.MAX_EVENT_FILE_BYTES
+            - len(raw.encode("utf-8"))
+            - len('"}')
+        )
+        exact = raw + "a" * padding + '"}'
+        self.assertEqual(len(exact.encode("utf-8")), bus_module.MAX_EVENT_FILE_BYTES)
+        self.module("probe")
+        with self.with_stdin_bytes(exact.encode("utf-8")):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(stdout):
+                code = bus_module.main(
+                    [
+                        "--event",
+                        "-",
+                        "--store",
+                        str(self.base / "events.jsonl"),
+                        "--registry",
+                        str(self.registry(registry_entry("probe"))),
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertIn("appended", stdout.getvalue())
+
+        one_over = exact + "b"
+        stdin = io.TextIOWrapper(
+            io.BytesIO(one_over.encode("utf-8")), encoding="utf-8"
+        )
+        with mock.patch.object(sys, "stdin", stdin):
+            code, _, stderr = self.cli(["-"])
+        self.assertEqual(code, 2)
+        self.assertIn("larger than", stderr)
+
+    def test_non_utf8_stdin_is_rejected_without_echo(self) -> None:
+        stdin = io.TextIOWrapper(io.BytesIO(b'{"a": "\xff\xfe"}'), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin):
+            code, _, stderr = self.cli(["-"])
+        self.assertEqual(code, 2)
+        self.assertIn("not UTF-8", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_text_only_stdin_stream_still_bounded(self) -> None:
+        # Подмена sys.stdin текстовым стримом без .buffer (как в
+        # contract-тесте с io.StringIO) обязана работать и быть ограничена.
+        oversized = "z" * (bus_module.MAX_EVENT_FILE_BYTES + 5)
+        stdin = io.StringIO(oversized)
+        with mock.patch.object(sys, "stdin", stdin):
+            code, _, stderr = self.cli(["-"])
+        self.assertEqual(code, 2)
+        self.assertIn("larger than", stderr)
+
+        raw = json.dumps(dict(EVENT, title="textio", source="daily"))
+        self.module("probe")
+        stdin = io.StringIO(raw)
+        with mock.patch.object(sys, "stdin", stdin):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(stdout):
+                code = bus_module.main(
+                    [
+                        "--event",
+                        "-",
+                        "--store",
+                        str(self.base / "events.jsonl"),
+                        "--registry",
+                        str(self.registry(registry_entry("probe"))),
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertIn("appended", stdout.getvalue())
 
 
 class IsolationTest(BusTestCase):
