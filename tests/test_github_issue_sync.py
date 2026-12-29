@@ -598,6 +598,29 @@ class ApiFailureTest(unittest.TestCase):
         self.assertNotIn(TOKEN, out + err)
         self.assertNotIn("access_token=", out + err)
 
+    def test_pull_request_with_marker_is_not_taken_for_issue(self) -> None:
+        # /issues отдаёт и PR: совпавший в теле PR маркер не должен
+        # подменять issue (иначе PATCH ушёл бы в PR, а issue не создан).
+        marker = render.marker_line(render.marker_key(EVENT))
+        pr = {
+            "number": 7,
+            "body": f"fixes event\n\n{marker}\n",
+            "pull_request": {"url": "https://api.github.com/repos/owner/repo/pulls/7"},
+        }
+        self.assertIsNone(github.find_issue([pr], marker))
+        transport = FakeTransport([ok([pr]), ok({"number": 8}, status=201)])
+        code, out, _, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+        self.assertEqual(code, 0)
+        self.assertEqual([call["method"] for call in transport.calls], ["GET", "POST"])
+        self.assertEqual(transport.calls[1]["url"], "https://api.github.com/repos/owner/repo/issues")
+        self.assertIn("created issue #8", out)
+
+    def test_real_issue_after_pull_request_is_found(self) -> None:
+        marker = render.marker_line(render.marker_key(EVENT))
+        pr = {"number": 7, "body": marker, "pull_request": {"url": "x"}}
+        issue = {"number": 8, "body": f"manual\n{marker}\n"}
+        self.assertEqual(github.find_issue([pr, issue], marker), (8, issue["body"]))
+
 
 class HealthcheckAndMainTest(unittest.TestCase):
     def test_healthcheck_ok_without_env(self) -> None:

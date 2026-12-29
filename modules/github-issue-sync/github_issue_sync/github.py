@@ -186,8 +186,15 @@ def list_issues(
 
 
 def find_issue(items: list[dict[str, Any]], marker: str) -> tuple[int, str] | None:
-    """Первое issue с маркером в теле: (number, body)."""
+    """Первое issue с маркером в теле: (number, body).
+
+    GitHub отдаёт в /issues и pull request'ы (у них есть поле ``pull_request``):
+    маркер в теле PR (например, цитата тела issue) не делает PR нашим issue,
+    иначе sync обновлял бы PR вместо создания/обновления issue.
+    """
     for item in items:
+        if item.get("pull_request") is not None:
+            continue
         number = item.get("number")
         body = item.get("body")
         if (
