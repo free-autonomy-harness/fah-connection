@@ -359,12 +359,20 @@ class EventStoreDurabilityTest(unittest.TestCase):
         partial = '{"type": "daily_digest", "title": "tor'
         self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
         stderr = io.StringIO()
-        with mock.patch.object(
-            Path, "open", side_effect=OSError("quarantine denied")
-        ) as open_mock, redirect_stderr(stderr):
-            # Сбой только на файле карантина; сам store идёт через os.open.
+        real_open = os.open
+        quarantine_calls: list[str] = []
+
+        def selective_open(target, *args, **kwargs):
+            if str(target).endswith(".quarantine"):
+                quarantine_calls.append(str(target))
+                raise OSError("quarantine denied")
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch("fah_connection.event_store.os.open", side_effect=selective_open), \
+             redirect_stderr(stderr):
+            # Сбой только на файле карантина; сам store открывается как обычно.
             result = self.store.append(self.payload)
-        open_mock.assert_called_once()
+        self.assertEqual(len(quarantine_calls), 1)
         self.assertTrue(result.appended)
         self.assertEqual(
             [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
@@ -373,13 +381,45 @@ class EventStoreDurabilityTest(unittest.TestCase):
         self.assertIn("partial last line", stderr.getvalue())
         self.assertIn("quarantine unavailable", stderr.getvalue())
 
+    def test_quarantined_symlink_not_followed(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        victim = self.path.parent / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        os.symlink(victim, Path(str(self.path) + ".quarantine"))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self.store.append(self.payload)
+        self.assertTrue(result.appended)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        self.assertEqual(
+            [event["id"] for event in self.store.read_events()], ["kept-1", "event-1"]
+        )
+        self.assertIn("quarantine unavailable", stderr.getvalue())
+
+    def test_quarantined_fifo_not_written_or_hung(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
+        partial = '{"type": "daily_digest", "title": "tor'
+        self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
+        fifo = Path(str(self.path) + ".quarantine")
+        os.mkfifo(fifo)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self.store.append(self.payload)
+        self.assertTrue(result.appended)
+        self.assertTrue(fifo.exists())
+        self.assertIn("quarantine unavailable", stderr.getvalue())
+
     def test_quarantine_write_failure_does_not_abort_append(self) -> None:
         self.path.parent.mkdir(parents=True)
         kept = json.dumps({"type": "daily_digest", "title": "kept", "id": "kept-1"})
         partial = '{"type": "daily_digest", "title": "tor'
         self.path.write_text(f"{kept}\n{partial}", encoding="utf-8")
         stderr = io.StringIO()
-        real_open = Path.open
+        real_fdopen = os.fdopen
 
         class FailingHandle:
             def __init__(self, handle):
@@ -395,12 +435,12 @@ class EventStoreDurabilityTest(unittest.TestCase):
             def write(self, data):
                 raise OSError("disk full")
 
-        def fake_open(target, *args, **kwargs):
-            if str(target).endswith(".quarantine"):
-                return FailingHandle(real_open(target, *args, **kwargs))
-            return real_open(target, *args, **kwargs)
+        def fake_fdopen(fd, *args, **kwargs):
+            # append открывает store напрямую через os.open/os.read/os.write;
+            # os.fdopen в этом пути использует только _quarantine.
+            return FailingHandle(real_fdopen(fd, *args, **kwargs))
 
-        with mock.patch.object(Path, "open", fake_open), redirect_stderr(stderr):
+        with mock.patch("fah_connection.event_store.os.fdopen", fake_fdopen), redirect_stderr(stderr):
             result = self.store.append(self.payload)
         self.assertTrue(result.appended)
         self.assertEqual(

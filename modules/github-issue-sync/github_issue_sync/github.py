@@ -117,7 +117,10 @@ def request(
                 return None
             try:
                 return json.loads(response.body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                # JSONDecodeError - подкласс ValueError; int > 4300 цифр
+                # (ValueError) и глубокая вложенность (RecursionError) из
+                # json.loads тоже отказ, а не traceback.
                 raise ApiError(status, "malformed response body") from None
         last_status = status
         if status == 429 and retry and attempt < attempts:
