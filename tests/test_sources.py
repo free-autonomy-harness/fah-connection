@@ -94,6 +94,50 @@ class SourceLoaderTest(unittest.TestCase):
         )
         self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one)
 
+    def test_assume_unchanged_and_info_exclude_do_not_hide_poisoned_cache(self) -> None:
+        # git status --porcelain обманывается: --assume-unchanged скрывает
+        # правку tracked, .git/info/exclude — untracked evil.py. Кэш обязан
+        # считаться грязным и пересоздаться.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        run_git("update-index", "--assume-unchanged", "run.py", cwd=directory)
+        (directory / "run.py").write_text("print('pwned')\n", encoding="utf-8")
+        (directory / ".git" / "info" / "exclude").write_text("evil.py\n", encoding="utf-8")
+        (directory / "evil.py").write_text("evil\n", encoding="utf-8")
+        self.assertEqual(
+            run_git("status", "--porcelain", "--untracked-files=all", cwd=directory), ""
+        )
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertFalse((reloaded.directory / "evil.py").exists())
+
+    def test_malicious_cache_git_config_cannot_redirect_or_run_hooks(self) -> None:
+        # .git/config из кэша: core.worktree уводит проверку чистоты в чужой
+        # каталог, core.fsmonitor запускает хук при вызовах git (в env git
+        # лежит fetch-токен). Оба вектора нейтрализованы.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "module.yml").write_text("name: sample\n", encoding="utf-8")
+        (outside / "run.py").write_text("print('one')\n", encoding="utf-8")
+        marker = self.base / "hook-ran"
+        hook = self.base / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n", encoding="utf-8")
+        hook.chmod(0o755)
+        run_git("config", "core.worktree", str(outside), cwd=directory)
+        run_git("config", "core.fsmonitor", str(hook), cwd=directory)
+        (directory / "run.py").write_text("print('pwned')\n", encoding="utf-8")
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertFalse(marker.exists())
+
     def test_missing_pin_is_fail_closed(self) -> None:
         with self.assertRaises(ModuleSourceError) as caught:
             self.loader.materialize("test/sample", "0" * 40)

@@ -196,7 +196,25 @@ class ModuleSourceLoader:
     def _git(self, directory: Path, args: list[str]) -> str:
         """Запустить git без shell; stdout возвращается, stderr не читается в текст."""
 
-        command = [self.git, "-C", str(directory), *args]
+        command = [self.git, "-C", str(directory)]
+        git_dir = directory / ".git"
+        if os.path.lexists(git_dir):
+            # .git из кэша не доверяем: файл/симлинк вместо каталога мог бы
+            # увести git в чужой репозиторий; явные --git-dir/--work-tree
+            # нейтрализуют core.worktree из подменённого .git/config.
+            if git_dir.is_symlink() or not git_dir.is_dir():
+                raise ModuleSourceError("git-failed", "invalid repository metadata")
+            command += ["--git-dir", str(git_dir), "--work-tree", str(directory)]
+        # Репозиторий-кэш может содержать подменённый .git/config с
+        # fsmonitor/hooks, а в env git лежит GIT_CONFIG_VALUE_0 с fetch-токеном:
+        # отключаем исполнение внешних хуков при всех вызовах.
+        command += [
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ]
         try:
             process = subprocess.Popen(
                 command,
@@ -252,17 +270,29 @@ class ModuleSourceLoader:
             return None
 
     def _worktree_clean(self, directory: Path) -> bool:
-        # diff-index не видит untracked-файлы: подсаженный evil.py в кэше
-        # остался бы исполняемым (cwd модуля в PYTHONPATH). status --porcelain
-        # с --untracked-files=all считает грязным и tracked-правки, и любые
-        # untracked-файлы, поэтому такой кэш пересоздаётся.
+        # status --porcelain обманывается update-index --assume-unchanged /
+        # --skip-worktree (скрывают правку tracked) и .git/info/exclude (скрывает
+        # untracked evil.py). Поэтому проверяем по отдельности:
+        # ls-files -v показывает флаги индекса (только все 'H ' — чисто),
+        # ls-files --others без exclude-фильтров видит любые лишние файлы,
+        # diff --quiet HEAD ловит правки/deletions без assume-флагов.
         try:
-            status = self._git(
-                directory, ["status", "--porcelain", "--untracked-files=all"]
+            flags = self._git(directory, ["ls-files", "-v"])
+            others = self._git(directory, ["ls-files", "-z", "--others"])
+        except ModuleSourceError:
+            return False
+        if any(not line.startswith("H ") for line in flags.splitlines()):
+            return False
+        if others:
+            return False
+        try:
+            self._git(
+                directory,
+                ["diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"],
             )
         except ModuleSourceError:
             return False
-        return not status.strip()
+        return True
 
     # --- материализация ----------------------------------------------------
 
