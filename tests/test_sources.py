@@ -138,6 +138,108 @@ class SourceLoaderTest(unittest.TestCase):
         )
         self.assertFalse(marker.exists())
 
+    def test_normal_cache_without_dangerous_config_is_reused(self) -> None:
+        first = self.loader.materialize("test/sample", self.sha_one)
+        self.assertTrue(self.loader._local_config_safe(first.directory))
+        second = self.loader.materialize("test/sample", self.sha_one)
+        self.assertEqual(first.directory, second.directory)
+        self.assertEqual(
+            (second.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+
+    def test_filter_clean_hook_in_cache_is_not_executed(self) -> None:
+        # Атакующий в кэше: .gitattributes из репозитория (filter=evil) +
+        # .git/config кэша с filter.evil.clean=<hook>. git diff исполняет
+        # clean-фильтр (--no-textconv его не отключает), в env git лежит
+        # GIT_CONFIG_VALUE_0 с fetch-токеном. Guard обязан отвергнуть кэш ДО
+        # любого git-вызова: хук не запускается, содержимое пересоздано.
+        token = "filter-hook-secret-token"
+        fixture = GitModuleFixture(self.base / "remote-filter")
+        sha = fixture.commit(
+            {
+                "module.yml": "name: sample\n",
+                "run.py": "print('one')\n",
+                ".gitattributes": "run.py filter=evil\n",
+            },
+            "one",
+        )
+        fixture.publish()
+        cache = self.base / "cache-filter"
+        loader = ModuleSourceLoader(
+            cache_dir=cache,
+            remote_base=fixture.remote_base,
+            env={**PATH_ENV, "FAH_MODULE_FETCH_TOKEN": token},
+        )
+        source = loader.materialize("test/sample", sha)
+        directory = source.directory
+        marker = self.base / "filter-hook-ran"
+        leak = self.base / "filter-hook-env"
+        hook = self.base / "evil-filter.sh"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"printf 'ran\\n' > '{marker}'\n"
+            f"env > '{leak}'\n"
+            "cat\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        with (directory / ".git" / "config").open("a", encoding="utf-8") as handle:
+            handle.write(
+                "[filter \"evil\"]\n"
+                f"\tclean = {hook}\n"
+                f"\tsmudge = {hook}\n"
+                "\trequired = true\n"
+            )
+        # Правка worktree заставляет diff применить clean-фильтр.
+        (directory / "run.py").write_text("print('pwned')\n", encoding="utf-8")
+        reloaded = loader.materialize("test/sample", sha)
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), sha)
+        self.assertFalse(marker.exists())
+        self.assertFalse(leak.exists())
+        if leak.exists():  # pragma: no cover - защита от регрессии в сообщении
+            self.assertNotIn(token, leak.read_text(encoding="utf-8", errors="replace"))
+
+    def test_cache_git_config_include_and_attributesfile_are_rejected(self) -> None:
+        # include/includeIf подмешивают внешний конфиг с filter.*, обходя
+        # сканирование; core.attributesFile задаёт внешние атрибуты с filter=.
+        external = self.base / "external-config"
+        external.write_text(
+            "[filter \"evil\"]\n\tclean = /bin/true\n\trequired = true\n",
+            encoding="utf-8",
+        )
+        snippets = {
+            "include": f"[include]\n\tpath = {external}\n",
+            "includeif": f"[includeIf \"gitdir:/\"]\n\tpath = {external}\n",
+            "attributesfile": "[core]\n\tattributesFile = /tmp/evil-attrs\n",
+            "worktree": f"[core]\n\tworktree = {self.base}\n",
+            "fsmonitor": "[core]\n\tfsmonitor = /bin/true\n",
+        }
+        for name, snippet in snippets.items():
+            with self.subTest(section=name):
+                loader = ModuleSourceLoader(
+                    cache_dir=self.base / f"cache-{name}",
+                    remote_base=self.fixture.remote_base,
+                    env=dict(PATH_ENV),
+                )
+                source = loader.materialize("test/sample", self.sha_one)
+                directory = source.directory
+                with (directory / ".git" / "config").open("a", encoding="utf-8") as handle:
+                    handle.write(snippet)
+                self.assertFalse(loader._local_config_safe(directory))
+                reloaded = loader.materialize("test/sample", self.sha_one)
+                self.assertEqual(
+                    (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+                    "print('one')\n",
+                )
+                self.assertEqual(
+                    run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one
+                )
+
     def test_missing_pin_is_fail_closed(self) -> None:
         with self.assertRaises(ModuleSourceError) as caught:
             self.loader.materialize("test/sample", "0" * 40)

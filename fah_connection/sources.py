@@ -57,6 +57,36 @@ GIT_TIMEOUT_SECONDS = 120.0
 # пользователя и системы не читается (GIT_CONFIG_GLOBAL/SYSTEM в _git_env).
 _GIT_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR")
 
+# Лимит размера локального .git/config кэша, который мы согласны разбирать.
+CONFIG_MAX_BYTES = 1024 * 1024
+
+# Опасные секции/ключи локального .git/config кэша (fail-closed).
+#   filter.*.clean/smudge/process/required — исполнение произвольного кода
+#     через git-фильтры (diff/checkout/status с фильтрами);
+#   include.* / includeif.* — подмешивание внешнего конфига с теми же
+#     секциями (обход сканирования);
+#   core.attributesfile — внешний файл атрибутов с filter=/diff=;
+#   core.worktree — увод git в чужой рабочий каталог;
+#   core.fsmonitor / core.hookspath — исполнение хуков (в env git лежит
+#     GIT_CONFIG_VALUE_0 с fetch-токеном).
+# core.autocrlf/core.eol/core.safecrlf код не исполняют (только переводы
+# строк) и не запрещаются; git diff --no-textconv не зовёт external diff.
+_DANGEROUS_CONFIG_PREFIXES = (
+    "filter.",
+    "include.",
+    "includeif.",
+    "core.attributesfile",
+    "core.worktree",
+    "core.fsmonitor",
+    "core.hookspath",
+)
+_RAW_CONFIG_SECTION_RE = re.compile(
+    r"(?im)^\s*\[\s*(?:filter|include|includeif)(?:\s|\]|\")"
+)
+_RAW_CONFIG_KEY_RE = re.compile(
+    r"(?im)^\s*(?:attributesfile|worktree|fsmonitor|hookspath)\s*="
+)
+
 
 class ModuleSourceError(RuntimeError):
     """Внешний модуль не удалось получить или проверить (fail-closed).
@@ -269,6 +299,65 @@ class ModuleSourceLoader:
         except ModuleSourceError:
             return None
 
+    def _local_config_safe(self, directory: Path) -> bool:
+        """Локальный .git/config кэша не содержит опасных секций/ключей.
+
+        Читается как обычный файл (без симлинков, с лимитом размера), парсится
+        без include-раскрытия: ``git config --file ... --no-includes --list -z``
+        возвращает пары ``key\\nvalue\\0``; нам нужны только имена ключей
+        (берём часть до первого ``\\n``). Любой матч префиксов
+        ``_DANGEROUS_CONFIG_PREFIXES`` (filter.*, include.*, includeIf.*,
+        core.attributesFile/core.worktree/core.fsmonitor/core.hooksPath) —
+        кэш недоверенный (fail-closed). Проверка идёт ДО любого чтения
+        worktree/diff в кэше.
+        """
+        config_path = directory / ".git" / "config"
+        try:
+            info = os.lstat(config_path)
+        except OSError:
+            return False
+        if not os.path.isfile(config_path) or os.path.islink(config_path):
+            return False
+        if info.st_size > CONFIG_MAX_BYTES:
+            return False
+        try:
+            # O_NOFOLLOW против подмены между lstat и open; читаем только
+            # обычный файл.
+            fd = os.open(config_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return False
+        try:
+            data = os.read(fd, CONFIG_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > CONFIG_MAX_BYTES:
+            return False
+        # Текстовая страховка поверх парсера git (fail-closed): секции
+        # [filter ...]/[include]/[includeIf ...] и ключи attributesfile/
+        # worktree/fsmonitor/hooksPath в любом регистре/пробелах.
+        text = data.decode("utf-8", errors="replace")
+        if _RAW_CONFIG_SECTION_RE.search(text) or _RAW_CONFIG_KEY_RE.search(text):
+            return False
+        try:
+            # --file не читает includes; --no-includes дублирует явно.
+            # Путь к конфигу передаётся после -C и --git-dir/--work-tree,
+            # -c core.fsmonitor=false/-c core.hooksPath=/dev/null стоят перед
+            # подкомандой, как и в _git.
+            out = self._git(
+                directory,
+                ["config", "--file", str(config_path), "--no-includes", "--list", "-z"],
+            )
+        except ModuleSourceError:
+            return False
+        entries = [item for item in out.split("\0") if item]
+        for entry in entries:
+            key = entry.split("\n", 1)[0].strip().lower()
+            if not key:
+                return False
+            if any(key.startswith(prefix) for prefix in _DANGEROUS_CONFIG_PREFIXES):
+                return False
+        return True
+
     def _worktree_clean(self, directory: Path) -> bool:
         # status --porcelain обманывается update-index --assume-unchanged /
         # --skip-worktree (скрывают правку tracked) и .git/info/exclude (скрывает
@@ -276,6 +365,13 @@ class ModuleSourceLoader:
         # ls-files -v показывает флаги индекса (только все 'H ' — чисто),
         # ls-files --others без exclude-фильтров видит любые лишние файлы,
         # diff --quiet HEAD ловит правки/deletions без assume-флагов.
+        # ПЕРЕД любым вызовом git в кэше отвергаем недоверенный .git/config:
+        # filter.*.clean/smudge/process исполняется при diff (его не выключает
+        # --no-textconv), include/includeIf подмешивает внешний конфиг,
+        # core.attributesFile/worktree/fsmonitor/hooksPath — векторы того же
+        # класса. Нет фильтров в config — .gitattributes с filter= безвреден.
+        if not self._local_config_safe(directory):
+            return False
         try:
             flags = self._git(directory, ["ls-files", "-v"])
             others = self._git(directory, ["ls-files", "-z", "--others"])
@@ -313,7 +409,14 @@ class ModuleSourceLoader:
                     raise ModuleSourceError(
                         "cache-invalid", "cache entry is not a directory"
                     )
-                if self._head(final) == pin and self._worktree_clean(final):
+                # Конфиг кэша проверяется ДО первого git-вызова (rev-parse/
+                # ls-files/diff): filter.*.clean/include/core.attributesFile
+                # могли бы исполнить код уже на этапе проверки HEAD/чистоты.
+                if (
+                    self._local_config_safe(final)
+                    and self._head(final) == pin
+                    and self._worktree_clean(final)
+                ):
                     return ModuleSource(repo, pin, final)
                 shutil.rmtree(final)
             self._fetch(repo, pin, root, final)
