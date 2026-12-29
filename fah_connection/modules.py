@@ -469,6 +469,22 @@ class ModuleRegistry:
             raise RegistryValidationError(
                 f"{registry_path}: invalid registry JSON at line {exc.lineno}, column {exc.colno}"
             ) from exc
+        except RegistryValidationError:
+            # Дубликат ключа от object_pairs_hook (_no_duplicate_json_keys):
+            # RegistryValidationError — подкласс ValueError, поэтому его надо
+            # пробросить раньше общего except ValueError, сохранив сообщение.
+            raise
+        except RecursionError as exc:
+            # Глубокая вложенность JSON: сырой RecursionError не должен давать
+            # traceback вместо RegistryValidationError (fail-closed, как bus).
+            raise RegistryValidationError(
+                f"{registry_path}: registry JSON is nested too deeply"
+            ) from exc
+        except ValueError as exc:
+            # int-литерал > 4300 цифр кидает сырой ValueError мимо JSONDecodeError.
+            raise RegistryValidationError(
+                f"{registry_path}: invalid registry JSON ({exc.__class__.__name__})"
+            ) from exc
         # Штатная среда шины: источник внешних модулей из env (кэш вне дерева).
         effective_loader = loader if loader is not None else ModuleSourceLoader()
         return cls.from_dict(
