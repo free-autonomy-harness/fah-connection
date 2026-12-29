@@ -387,14 +387,32 @@ def _quarantine(path: Path, tail: bytes) -> Path | None:
     """
 
     quarantine = Path(str(path) + ".quarantine")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        with quarantine.open("ab") as handle:
+        fd = os.open(quarantine, flags, 0o644)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            fd = -1
+            return None
+        with os.fdopen(fd, "ab") as handle:
+            fd = -1
             handle.write(tail)
             if not tail.endswith(b"\n"):
                 handle.write(b"\n")
             handle.flush()
             os.fsync(handle.fileno())
     except OSError:
+        if fd >= 0:
+            os.close(fd)
         return None
     return quarantine
 

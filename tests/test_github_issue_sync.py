@@ -621,6 +621,31 @@ class ApiFailureTest(unittest.TestCase):
         issue = {"number": 8, "body": f"manual\n{marker}\n"}
         self.assertEqual(github.find_issue([pr, issue], marker), (8, issue["body"]))
 
+    def test_json_bounds_are_closed_as_api_error(self) -> None:
+        # int > 4300 цифр (ValueError) и глубокая вложенность (RecursionError)
+        # из json.loads не должны выходить сырым исключением из request/sync.
+        bodies = (
+            b'[{"n": ' + b"9" * 5000 + b"}]",
+            b"[" * 100000 + b"]" * 100000,
+        )
+        for raw in bodies:
+            with self.subTest(size=len(raw)):
+                transport = FakeTransport([github.Response(200, raw)])
+                with self.assertRaises(github.ApiError) as ctx:
+                    github.request(
+                        "GET",
+                        "https://api.github.com/repos/owner/repo/issues",
+                        headers={},
+                        transport=transport,
+                    )
+                self.assertEqual(ctx.exception.status, 200)
+                self.assertEqual(ctx.exception.reason, "malformed response body")
+                transport = FakeTransport([github.Response(200, raw)])
+                code, out, err, _ = run_event(EVENT, dict(LIVE_ENV), transport)
+                self.assertEqual(code, 3)
+                self.assertNotIn(TOKEN, out + err)
+                self.assertIn("malformed response body", err)
+
 
 class HealthcheckAndMainTest(unittest.TestCase):
     def test_healthcheck_ok_without_env(self) -> None:
