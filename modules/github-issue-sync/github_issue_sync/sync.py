@@ -103,7 +103,10 @@ def read_event(stream: TextIO | None) -> dict[str, Any] | None:
     raw = read_event_stdin(stream)
     if not raw:
         return None
-    event = json.loads(raw)
+    try:
+        event = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("event JSON is nested too deeply") from exc
     if not isinstance(event, dict):
         raise ValueError("event must be a JSON object")
     return event
@@ -195,7 +198,12 @@ def consume(
         return EXIT_INVALID
     try:
         render.marker_key(event)
-    except ValueError as exc:
+        # Lone-surrogate из JSON-escape не кодируется в UTF-8: иначе print/JSON
+        # в dry-run/live падали сырым UnicodeEncodeError вместо invalid.
+        for key, value in event.items():
+            str(key).encode("utf-8")
+            str(value).encode("utf-8")
+    except (ValueError, UnicodeError) as exc:
         _fail(f"[github-issue-sync] invalid event: {exc}", token=token)
         return EXIT_INVALID
     delivered = sync_issue(

@@ -240,9 +240,21 @@ class EventBus:
         """Append-only ack-журнал; сбой журнала не отменяет доставку."""
         if not acks:
             return
+        fd = -1
         try:
             self.ack_log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.ack_log_path.open("a", encoding="utf-8") as handle:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_APPEND
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(self.ack_log_path, flags, 0o644)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("ack log is not a regular file (fail-closed)")
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                fd = -1
                 for ack in acks:
                     handle.write(
                         json.dumps(ack.as_dict(), ensure_ascii=False, sort_keys=True) + "\n"
@@ -255,6 +267,9 @@ class EventBus:
                 f"{exc.__class__.__name__}: {exc}",
                 file=sys.stderr,
             )
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     @staticmethod
     def _dispatch(
@@ -313,14 +328,32 @@ class EventBus:
         """Сохранить повреждённый ledger рядом и вернуть путь карантина."""
 
         quarantine = Path(f"{path}.corrupt")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         try:
-            with quarantine.open("ab") as qhandle:
+            fd = os.open(quarantine, flags, 0o644)
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                fd = -1
+                return None
+            with os.fdopen(fd, "ab") as qhandle:
+                fd = -1
                 qhandle.write(raw)
                 if raw and not raw.endswith(b"\n"):
                     qhandle.write(b"\n")
                 qhandle.flush()
                 os.fsync(qhandle.fileno())
         except OSError:
+            if fd >= 0:
+                os.close(fd)
             return None
         return quarantine
 
@@ -341,7 +374,20 @@ class EventBus:
         if path is not None:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                handle = path.open("a+b")
+                flags = (
+                    os.O_RDWR
+                    | os.O_CREAT
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(path, flags, 0o644)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise OSError("delivery ledger is not a regular file (fail-closed)")
+                    handle = os.fdopen(fd, "r+b")
+                except Exception:
+                    os.close(fd)
+                    raise
                 self._acquire_flock_ex(handle.fileno())
                 locked = True
                 handle.seek(0)
@@ -349,7 +395,7 @@ class EventBus:
                 if raw.strip():
                     try:
                         document = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                         corrupted = True
                         quarantine = self._quarantine_ledger(path, raw)
                         location = f" (quarantined to {quarantine})" if quarantine else ""

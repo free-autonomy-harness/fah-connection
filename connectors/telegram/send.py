@@ -28,6 +28,9 @@ from fah_connection.stdio import read_event_stdin  # noqa: E402
 API = "https://api.telegram.org"
 TIMEOUT = 15
 MAX_TEXT_LENGTH = 3900
+# Тело ответа Telegram (JSON) маленькое; без лимита чужой/сбойный endpoint
+# заставляет держать в памяти гигабайты.
+MAX_RESPONSE_BYTES = 64 * 1024
 
 
 def send_message(
@@ -52,7 +55,10 @@ def send_message(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("Telegram response body too large")
+        return json.loads(raw)
 
 
 def _retry_after(body: object, default: int = 2) -> int:
@@ -91,8 +97,10 @@ def send_with_retry(
             code = exc.code
             if code == 429 and attempt < attempts:
                 try:
-                    error_body = json.loads(exc.read().decode("utf-8", "replace"))
-                except (OSError, ValueError):
+                    error_body = json.loads(
+                        exc.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
+                    )
+                except (OSError, ValueError, RecursionError):
                     error_body = {}
                 time.sleep(_retry_after(error_body))
                 continue
@@ -109,8 +117,8 @@ def send_with_retry(
                 continue
             print("[telegram] network error — skip", file=sys.stderr)
             return False
-        except ValueError:
-            # HTTP 200 с невалидным JSON: тело ответа не логируем.
+        except (ValueError, RecursionError):
+            # HTTP 200 с невалидным/слишком глубоким JSON: тело ответа не логируем.
             print("[telegram] malformed API response — skip", file=sys.stderr)
             return False
         if _accepted(body):
@@ -162,7 +170,10 @@ def read_stdin_event() -> dict | None:
     raw = read_event_stdin(stream)
     if not raw:
         return None
-    event = json.loads(raw)
+    try:
+        event = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("event JSON is nested too deeply") from exc
     if not isinstance(event, dict):
         raise ValueError("event must be a JSON object")
     return event

@@ -322,7 +322,10 @@ def read_event(stream: Any) -> dict[str, Any] | None:
     raw = read_event_stdin(stream)
     if not raw:
         return None
-    event = json.loads(raw)
+    try:
+        event = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("event JSON is nested too deeply") from exc
     if not isinstance(event, dict):
         raise ValueError("event must be a JSON object")
     return event
