@@ -43,7 +43,8 @@ _LEGACY_IDENTITY_FIELDS = ("run_id", "type", "title", "detail", "url", "source",
 _REDACTED_EVENT_FIELDS = ("type", "title", "detail", "url", "source", "id")
 # Секреты в свободном тексте: значения известных секретов и типовые паттерны.
 _SECRET_QUERY = re.compile(
-    r"(?i)([?&](?:api_?key|token|access_token|secret|password|key)=)[^&#\s]+"
+    r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|password|key)=)"
+    r"[^&#\s]+"
 )
 _BEARER = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 # received_at: строгий ISO-8601 UTC с суффиксом Z (та же форма в schema-зеркале).

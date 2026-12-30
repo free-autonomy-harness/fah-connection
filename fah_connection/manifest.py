@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -223,8 +224,15 @@ def _timeout_field(value: Any, where: str) -> float:
         return DEFAULT_TIMEOUT_SECONDS
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ManifestError(f"{where}: timeout_seconds должен быть числом")
-    timeout = float(value)
-    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+    try:
+        timeout = float(value)
+    except (OverflowError, ValueError):
+        # int-гигант из YAML (10**400) кидает сырой OverflowError мимо
+        # ManifestError: fail-closed отказ контракта, как и для NaN/Inf.
+        raise ManifestError(
+            f"{where}: timeout_seconds вне диапазона (0, {MAX_TIMEOUT_SECONDS}]"
+        ) from None
+    if not math.isfinite(timeout) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
         raise ManifestError(
             f"{where}: timeout_seconds вне диапазона (0, {MAX_TIMEOUT_SECONDS}]"
         )
