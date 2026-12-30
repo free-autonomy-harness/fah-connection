@@ -23,6 +23,9 @@ RETRY_BACKOFF_SECONDS = 0.5
 MAX_RETRY_AFTER_SECONDS = 10
 PER_PAGE = 100
 MAX_PAGES = 100
+# Потолок тела ответа GitHub API: без него вредоносный/сбойный сервер
+# заставляет держать в памяти гигабайты.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,13 @@ class ApiError(RuntimeError):
 Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirect не преследуется: Authorization: Bearer не уедет на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
 def default_transport(
     method: str,
     url: str,
@@ -56,14 +66,21 @@ def default_transport(
     timeout: float = REQUEST_TIMEOUT,
 ) -> Response:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return Response(int(response.status), response.read(), dict(response.headers))
+        with opener.open(request, timeout=timeout) as response:
+            status = int(response.status)
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise ApiError(status, "response body too large")
+            return Response(status, payload, dict(response.headers))
     except urllib.error.HTTPError as exc:
         try:
-            payload = exc.read()
+            payload = exc.read(MAX_RESPONSE_BYTES)
         except OSError:
             payload = b""
+        finally:
+            exc.close()
         return Response(int(exc.code), payload, dict(exc.headers or {}))
 
 

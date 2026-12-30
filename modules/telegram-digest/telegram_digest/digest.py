@@ -126,6 +126,17 @@ def consume(
     if not token or not chat_id:
         _log("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are not set - skip", token, chat_id)
         return False
+    try:
+        # Lone-surrogate из JSON-escape не кодируется в UTF-8: иначе state._encode
+        # падал сырым UnicodeEncodeError вместо skip.
+        for field in state.SUMMARY_FIELDS:
+            value = event.get(field)
+            if value is not None:
+                str(value).encode("utf-8")
+        event_key(event)
+    except (UnicodeEncodeError, ValueError):
+        _log("invalid unicode in event - skip", token, chat_id)
+        return False
     moment = time.time() if now is None else float(now)
     send_digest: Sender = sender or send.send_with_retry
     try:

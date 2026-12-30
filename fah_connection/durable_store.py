@@ -353,9 +353,26 @@ class GitLedger:
         )
 
 
+def _ledger_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _ledger_reject_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {value}")
+
+
 def _parse_ledger(raw: bytes, name: str, label: str) -> tuple[list[str], dict[str, str]]:
     try:
-        document = json.loads(raw.decode("utf-8"))
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_ledger_no_duplicate_keys,
+            parse_constant=_ledger_reject_constant,
+        )
     except (RecursionError, ValueError) as exc:
         # Невалидный UTF-8/JSON (UnicodeDecodeError/JSONDecodeError — подклассы
         # ValueError), глубокая вложенность (RecursionError) и int > 4300 цифр
