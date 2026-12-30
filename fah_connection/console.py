@@ -115,6 +115,15 @@ def read_stdin_event(limit: int = MAX_STDIN_EVENT_BYTES) -> dict[str, Any] | Non
         raise ValueError("stdin event must contain valid JSON") from exc
     if not isinstance(event, dict):
         raise ValueError("stdin event must be a JSON object")
+    try:
+        # JSON-escape "\ud800" декодируется в lone-surrogate: печать/запись
+        # упали бы UnicodeEncodeError; контракт event-store отвергает такой
+        # вход до append (fail-closed, как EventStore._decode_event).
+        json.dumps(event, ensure_ascii=False).encode("utf-8")
+    except (RecursionError, UnicodeEncodeError) as exc:
+        raise ValueError(
+            "stdin event contains text that cannot be encoded as UTF-8"
+        ) from exc
     return event
 
 

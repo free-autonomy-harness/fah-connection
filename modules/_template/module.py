@@ -66,6 +66,15 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(event, dict):
         print("event must be a JSON object", file=sys.stderr)
         return EXIT_ERROR
+    try:
+        # JSON-escape "\ud800" декодируется в lone-surrogate: печать события
+        # упала бы UnicodeEncodeError traceback'ом, а не fail-closed exit 2.
+        json.dumps(event, ensure_ascii=False).encode("utf-8")
+    except (RecursionError, UnicodeEncodeError) as exc:
+        print(
+            f"invalid event JSON: {type(exc).__name__}", file=sys.stderr
+        )
+        return EXIT_ERROR
     return EXIT_DELIVERED if consume(event) else EXIT_SKIPPED
 
 

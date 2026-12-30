@@ -96,6 +96,19 @@ class TemplateModuleTest(unittest.TestCase):
                 self.assertNotIn("Traceback", completed.stderr)
                 self.assertIn("invalid event JSON", completed.stderr)
 
+    def test_template_entrypoint_surrogate_is_error_not_traceback(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, "module.py"],
+            cwd=TEMPLATE,
+            input='{"type":"daily_digest","title":"\\ud800"}',
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 2)
+        self.assertNotIn("Traceback", completed.stderr)
+        self.assertIn("invalid event JSON", completed.stderr)
+
     def test_template_entrypoint_rejects_oversized_stdin(self) -> None:
         oversized = '{"title":"' + "x" * (1024 * 1024) + '"}'
         completed = subprocess.run(

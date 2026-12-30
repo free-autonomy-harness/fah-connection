@@ -104,6 +104,19 @@ class ConsoleStdinLimitTest(unittest.TestCase):
             self.assertIsNone(read_stdin_event())
         self.assertEqual(requested, [MAX_STDIN_EVENT_BYTES + 1])
 
+    def test_surrogate_title_is_rejected_without_traceback(self) -> None:
+        raw = '{"type":"daily_digest","title":"\\ud800"}'
+        stderr = StringIO()
+        stdout = StringIO()
+        with mock.patch.object(sys, "stdin", StringIO(raw)), \
+             redirect_stdout(stdout), \
+             mock.patch.object(sys, "stderr", stderr):
+            code = console_main([])
+        self.assertEqual(code, 2)
+        self.assertIn("UTF-8", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+
     def test_tty_stdin_is_none_without_read(self) -> None:
         class TtyStream:
             def isatty(self) -> bool:
