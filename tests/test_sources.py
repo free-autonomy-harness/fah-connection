@@ -114,6 +114,67 @@ class SourceLoaderTest(unittest.TestCase):
         )
         self.assertFalse((reloaded.directory / "evil.py").exists())
 
+    def test_info_exclude_does_not_hide_untracked_file_at_clean_index(self) -> None:
+        # .git/info/exclude прячет evil.py от git: status --porcelain пуст,
+        # все tracked-файлы под флагом 'H ', diff тихий. Кэш всё равно
+        # считается грязным — проверка не полагается на exclude-фильтры git.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        (directory / ".git" / "info" / "exclude").write_text("evil.py\n", encoding="utf-8")
+        (directory / "evil.py").write_text("evil\n", encoding="utf-8")
+        self.assertTrue((directory / "evil.py").exists())
+        # Git самой кэш считает чистым: exclude-фильтр сработал.
+        self.assertEqual(
+            run_git("status", "--porcelain", "--untracked-files=all", cwd=directory), ""
+        )
+        flags = run_git("ls-files", "-v", cwd=directory)
+        self.assertTrue(flags and all(line.startswith("H ") for line in flags.splitlines()))
+        run_git("diff", "--quiet", "HEAD", "--", cwd=directory)
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertFalse((reloaded.directory / "evil.py").exists())
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one)
+
+    def test_gitignore_does_not_hide_untracked_file_at_clean_index(self) -> None:
+        # .gitignore тоже не может скрыть лишний файл от проверки чистоты.
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        (directory / ".gitignore").write_text("evil.py\n", encoding="utf-8")
+        (directory / "evil.py").write_text("evil\n", encoding="utf-8")
+        self.assertFalse(self.loader._worktree_clean(directory))
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertFalse((reloaded.directory / "evil.py").exists())
+
+    def test_untracked_file_in_subdirectory_is_detected(self) -> None:
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        sub = directory / "sub"
+        sub.mkdir()
+        (sub / "evil.py").write_text("evil\n", encoding="utf-8")
+        self.assertFalse(self.loader._worktree_clean(directory))
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertFalse((reloaded.directory / "sub").exists())
+
+    def test_untracked_symlinked_directory_is_detected(self) -> None:
+        source = self.loader.materialize("test/sample", self.sha_one)
+        directory = source.directory
+        outside = self.base / "outside-walk"
+        outside.mkdir()
+        (outside / "evil.py").write_text("evil\n", encoding="utf-8")
+        (directory / "link").symlink_to(outside)
+        self.assertFalse(self.loader._worktree_clean(directory))
+        # Пересоздание кэша должно удалить постороннюю запись.
+        reloaded = self.loader.materialize("test/sample", self.sha_one)
+        self.assertFalse((reloaded.directory / "link").is_symlink())
+        self.assertEqual(
+            (reloaded.directory / "run.py").read_text(encoding="utf-8"),
+            "print('one')\n",
+        )
+        self.assertEqual(run_git("rev-parse", "HEAD", cwd=reloaded.directory), self.sha_one)
+
     def test_malicious_cache_git_config_cannot_redirect_or_run_hooks(self) -> None:
         # .git/config из кэша: core.worktree уводит проверку чистоты в чужой
         # каталог, core.fsmonitor запускает хук при вызовах git (в env git

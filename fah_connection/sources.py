@@ -254,12 +254,17 @@ class ModuleSourceLoader:
             command += ["--git-dir", str(git_dir), "--work-tree", str(directory)]
         # Репозиторий-кэш может содержать подменённый .git/config с
         # fsmonitor/hooks, а в env git лежит GIT_CONFIG_VALUE_0 с fetch-токеном:
-        # отключаем исполнение внешних хуков при всех вызовах.
+        # отключаем исполнение внешних хуков и пользовательский файл
+        # исключений при всех вызовах. .gitignore и .git/info/exclude от
+        # конфигурации не отключить — поэтому _worktree_clean не полагается
+        # на ls-files --others вообще (см. обход рабочей копии там).
         command += [
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
             *args,
         ]
         try:
@@ -419,11 +424,14 @@ class ModuleSourceLoader:
 
     def _worktree_clean(self, directory: Path) -> bool:
         # status --porcelain обманывается update-index --assume-unchanged /
-        # --skip-worktree (скрывают правку tracked) и .git/info/exclude (скрывает
-        # untracked evil.py). Поэтому проверяем по отдельности:
+        # --skip-worktree (скрывают правку tracked). .gitignore,
+        # .git/info/exclude и core.excludesFile обманывают git ls-files
+        # --others: подсаженный файл можно скрыть от самого git, но не от
+        # прямого обхода диска. Поэтому проверяем по отдельности:
         # ls-files -v показывает флаги индекса (только все 'H ' — чисто),
-        # ls-files --others без exclude-фильтров видит любые лишние файлы,
-        # diff --quiet HEAD ловит правки/deletions без assume-флагов.
+        # обход рабочей копии видит любые лишние файлы независимо от
+        # exclude-фильтров, diff --quiet HEAD ловит правки/deletions без
+        # assume-флагов.
         # ПЕРЕД любым вызовом git в кэше отвергаем недоверенный .git/config:
         # filter.*.clean/smudge/process исполняется при diff (его не выключает
         # --no-textconv), include/includeIf подмешивает внешний конфиг,
@@ -433,12 +441,12 @@ class ModuleSourceLoader:
             return False
         try:
             flags = self._git(directory, ["ls-files", "-v"])
-            others = self._git(directory, ["ls-files", "-z", "--others"])
+            tracked = self._git(directory, ["ls-files", "-z"])
         except ModuleSourceError:
             return False
         if any(not line.startswith("H ") for line in flags.splitlines()):
             return False
-        if others:
+        if self._untracked_present(directory, tracked):
             return False
         try:
             self._git(
@@ -448,6 +456,28 @@ class ModuleSourceLoader:
         except ModuleSourceError:
             return False
         return True
+
+    def _untracked_present(self, directory: Path, tracked: str) -> bool:
+        """Любая запись на диске вне индекса — кэш грязный.
+
+        ``git ls-files --others`` не используется: нет надёжного способа
+        отключить exclude-фильтры (``.gitignore``, ``.git/info/exclude``,
+        ``core.excludesFile``), поэтому рабочая копия обходится напрямую и
+        каждая запись сверяется со списком отслеживаемых файлов
+        (``git ls-files -z``). ``.git`` не сканируется — это метаданные
+        кэша, а не содержимое модуля.
+        """
+        tracked_paths = {Path(item) for item in tracked.split("\0") if item}
+        for root, dirs, files in os.walk(directory):
+            dirs[:] = [name for name in dirs if name != ".git"]
+            for name in files:
+                if Path(root, name).relative_to(directory) not in tracked_paths:
+                    return True
+            for name in dirs:
+                path = Path(root, name)
+                if path.is_symlink() and path.relative_to(directory) not in tracked_paths:
+                    return True
+        return False
 
     # --- материализация ----------------------------------------------------
 
