@@ -1000,5 +1000,58 @@ class StoreDecodeAndSymlinkTest(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
+class BoundedStoreReadTest(unittest.TestCase):
+    """Store JSONL: чтение ограничено MAX_STORE_BYTES (fail-closed, O_NOFOLLOW)."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tempdir.name)
+        self.path = self.base / "events.jsonl"
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_oversized_store_read_is_event_store_error(self) -> None:
+        from fah_connection.event_store import MAX_STORE_BYTES
+
+        self.path.write_bytes(
+            b'{"type": "daily_digest", "title": "t"}\n'
+            + b"x" * (MAX_STORE_BYTES)
+        )
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore(self.path).read_events()
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_oversized_store_append_fails_closed_without_modifying(self) -> None:
+        from fah_connection.event_store import MAX_STORE_BYTES
+
+        with self.path.open("wb") as handle:
+            handle.write(b'{"type": "daily_digest", "title": "t"}\n')
+            handle.truncate(MAX_STORE_BYTES + 1)
+        before = self.path.stat().st_size
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore(self.path).append({"type": "daily_digest", "title": "new"})
+        self.assertIn("larger than", str(caught.exception))
+        self.assertEqual(self.path.stat().st_size, before)
+
+    def test_store_at_exact_limit_parses_identically_one_over_fails(self) -> None:
+        from fah_connection.event_store import MAX_STORE_BYTES
+
+        base = b'{"type": "daily_digest", "title": "'
+        suffix = b'"}\n'
+        title_len = MAX_STORE_BYTES - len(base) - len(suffix)
+        raw = base + b"a" * title_len + suffix
+        self.assertEqual(len(raw), MAX_STORE_BYTES)
+        self.path.write_bytes(raw)
+        events = EventStore(self.path).read_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "daily_digest")
+        self.assertEqual(events[0]["title"], "a" * title_len)
+        self.path.write_bytes(raw + b"\n")
+        with self.assertRaises(EventStoreError) as caught:
+            EventStore(self.path).read_events()
+        self.assertIn("larger than", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

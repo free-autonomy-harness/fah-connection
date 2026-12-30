@@ -190,6 +190,79 @@ class SendRetryTest(unittest.TestCase):
         sleep.assert_called_once_with(0)
 
 
+class BoundedResponseTest(unittest.TestCase):
+    """Тело ответа Telegram читается не больше MAX_RESPONSE_BYTES + 1."""
+
+    class _Body:
+        def __init__(self, raw: bytes) -> None:
+            self.raw = raw
+            self.requests: list[int] = []
+
+        def read(self, size: int = -1) -> bytes:
+            self.requests.append(size)
+            if size is None or size < 0:
+                return self.raw
+            return self.raw[:size]
+
+        def close(self) -> None:
+            pass
+
+    def test_oversized_response_is_clean_malformed_skip(self) -> None:
+        body = self._Body(b'{"ok": true, "pad": "' + b"x" * (send.MAX_RESPONSE_BYTES + 1) + b'"}')
+        response = mock.MagicMock()
+        response.read.side_effect = body.read
+        response.__enter__.return_value = response
+        stderr = io.StringIO()
+        with mock.patch.object(send.urllib.request, "urlopen", return_value=response), \
+             redirect_stderr(stderr):
+            ok = send.send_with_retry("t", "c", "text", attempts=1)
+        self.assertFalse(ok)
+        self.assertIn("malformed API response", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertEqual(body.requests, [send.MAX_RESPONSE_BYTES + 1])
+
+    def test_response_at_exact_limit_parses_identically(self) -> None:
+        prefix = b'{"ok": true, "result": {"message_id": 7}, "pad": "'
+        suffix = b'"}'
+        pad = send.MAX_RESPONSE_BYTES - len(prefix) - len(suffix)
+        raw = prefix + b"p" * pad + suffix
+        self.assertEqual(len(raw), send.MAX_RESPONSE_BYTES)
+        body = self._Body(raw)
+        response = mock.MagicMock()
+        response.read.side_effect = body.read
+        response.__enter__.return_value = response
+        with mock.patch.object(send.urllib.request, "urlopen", return_value=response):
+            parsed = send.send_message("t", "c", "text")
+        self.assertEqual(parsed["ok"], True)
+        self.assertEqual(parsed["result"], {"message_id": 7})
+        self.assertEqual(body.requests, [send.MAX_RESPONSE_BYTES + 1])
+
+    def test_deeply_nested_stdin_event_is_rejected_cleanly(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            with mock.patch.object(
+                send.sys, "stdin", io.StringIO("[" * 60000 + "]" * 60000)
+            ):
+                send.read_stdin_event()
+        self.assertNotIsInstance(caught.exception, RecursionError)
+        self.assertIn("nested", str(caught.exception))
+
+    def test_oversized_429_error_body_uses_default_retry_after(self) -> None:
+        oversized = self._Body(b'{"parameters": {"retry_after": 99}, "pad": "' + b"x" * send.MAX_RESPONSE_BYTES + b'"}')
+        rate_limited = urllib.error.HTTPError(
+            "https://api.telegram.org/bot-token/sendMessage",
+            429,
+            "Too Many",
+            {},
+            oversized,
+        )
+        with mock.patch.object(send, "send_message", side_effect=[rate_limited, {"ok": True}]), \
+             mock.patch.object(send.time, "sleep") as sleep:
+            ok = send.send_with_retry("t", "c", "text")
+        self.assertTrue(ok)
+        sleep.assert_called_once_with(2)
+        self.assertEqual(oversized.requests, [send.MAX_RESPONSE_BYTES + 1])
+
+
 class MainTest(unittest.TestCase):
     def test_missing_secrets_skips_without_network(self) -> None:
         stderr = io.StringIO()

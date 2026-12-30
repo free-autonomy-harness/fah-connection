@@ -61,6 +61,10 @@ RETRY_BACKOFF_SECONDS = 2.0
 # Лимит чтения события (stdin '-' и --event файл): как MAX_EVENT_FILE_BYTES в
 # bus-эталоне; читается limit+1 байт, превышение — отказ без буферизации хвоста.
 MAX_EVENT_BYTES = 1024 * 1024
+
+# Delivery-ledger из checkout/store читается с лимитом (1 MiB, как
+# gitleaks_scan.MAX_META_BYTES): гигантский/подменённый ledger не съедает память.
+MAX_LEDGER_BYTES = 1024 * 1024
 # Git может вывести remote URL с credentials: userinfo вырезается из логов/ошибок.
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]+@")
 # Имя записи delivery-ledger: ровно sha256(identity) + .json, как пишет bus.
@@ -309,14 +313,21 @@ class GitLedger:
             # Fail-closed до любых побочных действий (unlink/read): чужое имя
             # нельзя ни прочитать, ни «прибрать» как пустой bus-файл.
             _validate_ledger_name(path.name)
-            if not path.is_file():
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise DurableStoreError(
+                    f"local delivery ledger {path.name} is a symlink (fail-closed)"
+                )
+            if not stat.S_ISREG(info.st_mode):
                 continue
-            if path.stat().st_size == 0:
+            if info.st_size == 0:
                 # Пустой файл создаёт сам bus (open a+b без записи): данных в нём
                 # нет, и в allowlist коммита он попасть не должен.
                 path.unlink()
                 continue
-            records[path.name] = path.read_bytes()
+            records[path.name] = _read_ledger_file_limited(
+                path, path.name, "local"
+            )
         return records
 
     def commit(self) -> LedgerCommitResult:
@@ -331,7 +342,10 @@ class GitLedger:
                 _validate_ledger_name(name)
                 target = self.repo.root / self.ledger_dir / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                current = target.read_bytes() if target.exists() else None
+                if os.path.lexists(target):
+                    current = _read_ledger_file_limited(target, name, "stored")
+                else:
+                    current = None
                 merged = merge_ledger(current, raw, name)
                 if current != merged:
                     target.write_bytes(merged)
@@ -353,6 +367,45 @@ class GitLedger:
         )
 
 
+def _read_ledger_file_limited(path: Path, name: str, label: str) -> bytes:
+    """Прочитать ledger из checkout/store с лимитом и без следования symlink.
+
+    O_NONBLOCK: FIFO не виснет на open; O_NOFOLLOW + fstat(S_ISREG): symlink
+    и не-файл отвергаются до чтения; read(limit+1): память ограничена
+    MAX_LEDGER_BYTES даже при росте файла после stat.
+    """
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise DurableStoreError(
+            f"{label} delivery ledger {name} cannot be read: {exc.__class__.__name__}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise DurableStoreError(
+                f"{label} delivery ledger {name} is not a regular file (fail-closed)"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_LEDGER_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_LEDGER_BYTES:
+        raise DurableStoreError(
+            f"{label} delivery ledger {name} is larger than "
+            f"{MAX_LEDGER_BYTES} bytes (fail-closed)"
+        )
+    return raw
+
+
 def _ledger_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -367,6 +420,11 @@ def _ledger_reject_constant(value: str) -> Any:
 
 
 def _parse_ledger(raw: bytes, name: str, label: str) -> tuple[list[str], dict[str, str]]:
+    if len(raw) > MAX_LEDGER_BYTES:
+        raise DurableStoreError(
+            f"{label} delivery ledger {name} is larger than "
+            f"{MAX_LEDGER_BYTES} bytes (fail-closed)"
+        )
     try:
         document = json.loads(
             raw.decode("utf-8"),

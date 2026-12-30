@@ -639,6 +639,101 @@ class StdinEventSourceTest(BusTestCase):
         self.assertIn("appended", stdout.getvalue())
 
 
+class BoundedLedgerTest(BusTestCase):
+    """Delivery-ledger: bounded read + no-follow/regular + clean error path."""
+
+    def test_oversized_ledger_is_ignored_with_warning_and_delivery_continues(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        event = dict(EVENT, id="ledger-oversize")
+        path = bus._ledger_path(event)
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{" + b" " * (bus_module.MAX_LEDGER_BYTES + 1) + b"}")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = bus.publish(event)
+        self.assertEqual(
+            [(item.module, item.status) for item in result.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(len(self.records(module_dir)), 1)
+        err = stderr.getvalue()
+        self.assertIn("delivery ledger unavailable", err)
+        self.assertIn("larger than", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_symlink_ledger_is_not_followed_and_delivery_continues(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        event = dict(EVENT, id="ledger-symlink")
+        path = bus._ledger_path(event)
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        victim = self.base / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        os.symlink(victim, path)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = bus.publish(event)
+        self.assertEqual(
+            [(item.module, item.status) for item in result.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(len(self.records(module_dir)), 1)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        self.assertIn("delivery ledger unavailable", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_deep_json_ledger_is_quarantined_not_crash(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        event = dict(EVENT, id="ledger-deep-json")
+        path = bus._ledger_path(event)
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"[" * 60000 + b"]" * 60000)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = bus.publish(event)
+        self.assertEqual(
+            [(item.module, item.status) for item in result.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(len(self.records(module_dir)), 1)
+        self.assertIn("corrupted", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_ledger_at_exact_limit_is_honored(self) -> None:
+        module_dir = self.module()
+        registry_path = self.registry(registry_entry("probe"))
+        bus = EventBus(self.store, registry_path=registry_path)
+        event = dict(EVENT, id="ledger-limit")
+        path = bus._ledger_path(event)
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = '{"identity": ["id", "ledger-limit"], "received_by": {"probe": "delivered", "pad": "'
+        suffix = '"}}'
+        pad = bus_module.MAX_LEDGER_BYTES - len(prefix) - len(suffix)
+        raw = (prefix + "p" * pad + suffix).encode("utf-8")
+        self.assertEqual(len(raw), bus_module.MAX_LEDGER_BYTES)
+        json.loads(raw)
+        path.write_bytes(raw)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = bus.publish(event)
+        # Ledger с exact-limit размером прочитан и учтён: модуль не перезапущен.
+        self.assertEqual(
+            [(item.module, item.status) for item in result.modules],
+            [("probe", "delivered")],
+        )
+        self.assertEqual(self.records(module_dir), [])
+        self.assertNotIn("unavailable", stderr.getvalue())
+
+
 class IsolationTest(BusTestCase):
     def test_disabled_module_is_not_run_and_does_not_block_others(self) -> None:
         disabled_dir = self.module("disabled")
