@@ -97,9 +97,14 @@ def send_with_retry(
             code = exc.code
             if code == 429 and attempt < attempts:
                 try:
-                    error_body = json.loads(
-                        exc.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
-                    )
+                    # Канон send_message ниже: читается MAX+1, oversized-тело
+                    # отклоняется fail-closed (default retry_after, парсинга
+                    # нет) -- без +1 oversized-ответ читался ровно лимитом.
+                    raw = exc.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        error_body = {}
+                    else:
+                        error_body = json.loads(raw.decode("utf-8", "replace"))
                 except (OSError, ValueError, RecursionError):
                     error_body = {}
                 time.sleep(_retry_after(error_body))
