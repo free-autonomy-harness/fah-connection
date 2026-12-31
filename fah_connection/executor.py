@@ -49,6 +49,17 @@ BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "TMPDIR")
 # токен fetch принадлежит загрузчику и не передаётся модулю никогда, даже если
 # он объявил это имя в required_secrets.
 LOADER_ONLY_ENV = frozenset({"FAH_MODULE_FETCH_TOKEN"})
+# Зарезервированные имена рантайма: base_env уже задаёт их (PATH/LANG/...,
+# курированный PYTHONPATH = каталог модуля + корень шины, PYTHONIOENCODING =
+# utf-8), а прочие PYTHON*/LD_* меняют сам интерпретатор/загрузчик. Модуль не
+# может переопределить их через required_secrets (иначе родительский PYTHONPATH
+# подменяет курированный и подгружает чужой код, ср. LOADER_ONLY_ENV).
+RESERVED_ENV_PREFIXES = ("PYTHON", "LD_")
+RESERVED_ENV_KEYS = frozenset(BASE_ENV_KEYS) | LOADER_ONLY_ENV
+
+
+def _reserved_env_name(name: str) -> bool:
+    return name in RESERVED_ENV_KEYS or name.startswith(RESERVED_ENV_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -81,7 +92,7 @@ def module_env(
     source = os.environ if parent is None else parent
     env = base_env(module_dir, source)
     for name in module.required_secrets:
-        if name in LOADER_ONLY_ENV:
+        if _reserved_env_name(name):
             continue
         value = source.get(name)
         if value:
