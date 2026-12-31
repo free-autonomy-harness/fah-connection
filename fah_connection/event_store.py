@@ -55,6 +55,11 @@ _DECIMAL_INTEGER = re.compile(r"^[0-9]+$")
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STORE_PATH = ROOT / "data" / "events.jsonl"
+# Store — append-only JSONL в checkout; читается не больше limit+1 байт до
+# разбора (4 MiB как fah-core scripts.common.MAX_JSON_BYTES / chronicle
+# MAX_TREE_FILE_BYTES), чтобы гигантский/подменённый store не съел память.
+MAX_STORE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 class EventStoreError(RuntimeError):
@@ -418,6 +423,26 @@ def _quarantine(path: Path, tail: bytes) -> Path | None:
     return quarantine
 
 
+def _read_store_bounded(fd: int, path: Path) -> bytes:
+    """Прочитать store с лимитом MAX_STORE_BYTES (read не больше limit+1)."""
+
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_STORE_BYTES:
+        chunk = os.read(
+            fd, min(_READ_CHUNK_BYTES, MAX_STORE_BYTES + 1 - total)
+        )
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > MAX_STORE_BYTES:
+        raise EventStoreError(
+            f"{path}: event store is larger than {MAX_STORE_BYTES} bytes (fail-closed)"
+        )
+    return b"".join(chunks)
+
+
 def _open_store_file(path: Path, *, create: bool = False, writable: bool = False) -> int:
     """Открыть store как обычный файл, не доверяя его типу (fail-closed).
 
@@ -467,9 +492,7 @@ class EventStore:
             # Читатель не должен видеть недописанную строку живого append.
             fcntl.flock(fd, fcntl.LOCK_SH)
             try:
-                raw = b""
-                while chunk := os.read(fd, 1024 * 1024):
-                    raw += chunk
+                raw = _read_store_bounded(fd, self.path)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -511,9 +534,7 @@ class EventStore:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                raw = b""
-                while chunk := os.read(fd, 1024 * 1024):
-                    raw += chunk
+                raw = _read_store_bounded(fd, self.path)
                 events, valid_bytes = _parse_prefix(raw, self.path)
                 if valid_bytes < len(raw):
                     # Хвост после сбоя писателя: карантин + truncate до последней

@@ -21,6 +21,9 @@ READ_BACK_ATTEMPTS = 3
 READ_BACK_BACKOFF_SECONDS = 0.02
 LEDGER_LOCK_TIMEOUT_SECONDS = 5.0
 LEDGER_LOCK_BACKOFF_SECONDS = 0.01
+# Delivery-ledger читается с лимитом (1 MiB, как durable_store.MAX_LEDGER_BYTES
+# и gitleaks_scan.MAX_META_BYTES): гигантский ledger не съедает память.
+MAX_LEDGER_BYTES = 1024 * 1024
 MAX_EVENT_FILE_BYTES = 1024 * 1024
 
 from . import executor
@@ -391,7 +394,12 @@ class EventBus:
                 self._acquire_flock_ex(handle.fileno())
                 locked = True
                 handle.seek(0)
-                raw = handle.read()
+                raw = handle.read(MAX_LEDGER_BYTES + 1)
+                if len(raw) > MAX_LEDGER_BYTES:
+                    raise OSError(
+                        f"delivery ledger {path.name} is larger than "
+                        f"{MAX_LEDGER_BYTES} bytes (fail-closed)"
+                    )
                 if raw.strip():
                     try:
                         document = json.loads(raw.decode("utf-8"))

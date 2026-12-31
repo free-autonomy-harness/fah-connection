@@ -24,6 +24,7 @@ from fah_connection.durable_store import (
     GitEventStore,
     GitLedger,
     MAX_EVENT_BYTES,
+    MAX_LEDGER_BYTES,
     merge_ledger,
     sanitize_git_output,
 )
@@ -386,6 +387,59 @@ class DurableLedgerTest(unittest.TestCase):
             self.stored()["received_by"],
             {"telegram": "delivered", "hello-export": "delivered"},
         )
+
+    def test_oversized_local_ledger_is_rejected_fail_closed(self) -> None:
+        clone = self.origin.clone()
+        head = self.origin.sha()
+        target = clone / self.LEDGER / self.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as handle:
+            handle.write(b'{"identity": ["id", "e"], "received_by": {}}')
+            handle.truncate(MAX_LEDGER_BYTES + 1)
+        with self.assertRaises(DurableStoreError) as caught:
+            self.ledger(clone).commit()
+        self.assertIn("larger than", str(caught.exception))
+        self.assertEqual(self.origin.sha(), head)
+
+    def test_symlink_local_ledger_is_rejected_and_not_followed(self) -> None:
+        clone = self.origin.clone()
+        target = clone / self.LEDGER / self.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        victim = clone / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        os.symlink(victim, target)
+        with self.assertRaises(DurableStoreError) as caught:
+            self.ledger(clone).commit()
+        self.assertIn("symlink", str(caught.exception))
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+
+    def test_ledger_file_limited_at_exact_limit_and_one_over(self) -> None:
+        from fah_connection.durable_store import _read_ledger_file_limited
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / self.name
+            prefix = '{"identity": ["id", "e"], "received_by": {"m": "delivered", "pad": "'
+            suffix = '"}}'
+            pad = MAX_LEDGER_BYTES - len(prefix) - len(suffix)
+            exact = (prefix + "p" * pad + suffix).encode("utf-8")
+            self.assertEqual(len(exact), MAX_LEDGER_BYTES)
+            path.write_bytes(exact)
+            self.assertEqual(
+                _read_ledger_file_limited(path, self.name, "local"), exact
+            )
+            # Тот же байтовый ввод парсится идентично merge_ledger.
+            merged = json.loads(merge_ledger(exact, exact, self.name))
+            self.assertEqual(merged["identity"], ["id", "e"])
+            self.assertEqual(merged["received_by"]["m"], "delivered")
+            path.write_bytes(exact + b" ")
+            with self.assertRaises(DurableStoreError) as caught:
+                _read_ledger_file_limited(path, self.name, "local")
+            self.assertIn("larger than", str(caught.exception))
+
+    def test_direct_merge_ledger_oversized_is_rejected(self) -> None:
+        with self.assertRaises(DurableStoreError) as caught:
+            merge_ledger(None, b" " * (MAX_LEDGER_BYTES + 1), self.name)
+        self.assertIn("larger than", str(caught.exception))
 
     def test_merge_keeps_delivered_sticky(self) -> None:
         current = (
