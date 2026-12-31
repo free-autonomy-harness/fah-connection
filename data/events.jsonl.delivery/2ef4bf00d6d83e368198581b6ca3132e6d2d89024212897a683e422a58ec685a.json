@@ -1,0 +1,1 @@
+{"identity": ["id", "sha256:a78f7fd245d444b8e2ddd118dc9b3350dd2e852e1a6b1ca7c45f1db882b6eb3a"], "received_by": {"console": "delivered", "github-issue-sync": "missing-secrets", "hello-export": "missing-secrets", "telegram": "missing-secrets", "telegram-digest": "disabled", "webhook-notify": "missing-secrets"}}
