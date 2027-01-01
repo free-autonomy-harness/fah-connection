@@ -486,7 +486,15 @@ def _read_stdin_limited() -> str:
     фиксированным сообщением без эха содержимого входа.
     """
 
-    raw = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
+    binary = getattr(sys.stdin, "buffer", None)
+    if binary is None:
+        text = sys.stdin.read(MAX_EVENT_BYTES + 1)
+        if len(text) > MAX_EVENT_BYTES:
+            raise DurableStoreError(
+                f"event input on stdin is larger than {MAX_EVENT_BYTES} bytes"
+            )
+        return text
+    raw = binary.read(MAX_EVENT_BYTES + 1)
     if len(raw) > MAX_EVENT_BYTES:
         raise DurableStoreError(
             f"event input on stdin is larger than {MAX_EVENT_BYTES} bytes"

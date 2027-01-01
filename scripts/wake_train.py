@@ -43,6 +43,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -272,12 +273,31 @@ def build_dispatch_payload(
 
 # --- resolve target: env override → fah.config.yml (stdlib-срез) -----------
 def _read_config_text(path: Path) -> str:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        raw = path.read_bytes()
+        fd = os.open(path, flags)
     except OSError as exc:
         raise WakeError(
             f"fah.config.yml не читается: {type(exc).__name__}"
         ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise WakeError("fah.config.yml не является обычным файлом")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+    except OSError as exc:
+        raise WakeError(
+            f"fah.config.yml не читается: {type(exc).__name__}"
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > MAX_CONFIG_BYTES:
         raise WakeError("fah.config.yml превышает лимит размера")
     try:

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -94,29 +95,34 @@ def send_with_retry(
         try:
             body = send_message(token, chat_id, text, parse_mode=parse_mode)
         except urllib.error.HTTPError as exc:
-            code = exc.code
-            if code == 429 and attempt < attempts:
-                try:
-                    # Канон send_message ниже: читается MAX+1, oversized-тело
-                    # отклоняется fail-closed (default retry_after, парсинга
-                    # нет) -- без +1 oversized-ответ читался ровно лимитом.
-                    raw = exc.read(MAX_RESPONSE_BYTES + 1)
-                    if len(raw) > MAX_RESPONSE_BYTES:
+            try:
+                code = exc.code
+                if code == 429 and attempt < attempts:
+                    try:
+                        # Канон send_message ниже: читается MAX+1, oversized-тело
+                        # отклоняется fail-closed (default retry_after, парсинга
+                        # нет) -- без +1 oversized-ответ читался ровно лимитом.
+                        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+                        if len(raw) > MAX_RESPONSE_BYTES:
+                            error_body = {}
+                        else:
+                            error_body = json.loads(raw.decode("utf-8", "replace"))
+                    except (OSError, http.client.HTTPException, ValueError, RecursionError):
                         error_body = {}
-                    else:
-                        error_body = json.loads(raw.decode("utf-8", "replace"))
-                except (OSError, ValueError, RecursionError):
-                    error_body = {}
-                time.sleep(_retry_after(error_body))
-                continue
-            if 500 <= code < 600 and attempt < attempts:
-                time.sleep(2 * attempt)
-                continue
-            print(f"[telegram] HTTP {code} — skip", file=sys.stderr)
-            return False
-        except OSError:
-            # URLError, timeout and connection errors are OSError subclasses.
-            # Do not log the exception: it can contain the credential-bearing URL.
+                    time.sleep(_retry_after(error_body))
+                    continue
+                if 500 <= code < 600 and attempt < attempts:
+                    time.sleep(2 * attempt)
+                    continue
+                print(f"[telegram] HTTP {code} — skip", file=sys.stderr)
+                return False
+            finally:
+                exc.close()
+        except (OSError, http.client.HTTPException):
+            # URLError, timeout and connection errors (OSError) and malformed
+            # HTTP responses (http.client.HTTPException: BadStatusLine,
+            # IncompleteRead). Do not log the exception: it can contain the
+            # credential-bearing URL.
             if attempt < attempts:
                 time.sleep(2 * attempt)
                 continue
