@@ -123,11 +123,12 @@ def request(
     for attempt in range(1, attempts + 1):
         try:
             response = send(method, url, headers, body)
-        except (OSError, http.client.HTTPException) as exc:
-            # URLError/timeout/connection errors (OSError) и битый HTTP-ответ
-            # http.client (BadStatusLine/IncompleteRead/InvalidURL/LineTooLong -
-            # HTTPException, не OSError): текст исключения может содержать URL
-            # с токеном, поэтому наружу только класс.
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            # URLError/timeout/connection errors (OSError), invalid URL
+            # (ValueError) и битый HTTP-ответ http.client (BadStatusLine/
+            # IncompleteRead/InvalidURL/LineTooLong - HTTPException, не OSError):
+            # текст исключения может содержать URL с токеном, поэтому наружу
+            # только класс.
             last_status = None
             if retry and attempt < attempts:
                 sleep(RETRY_BACKOFF_SECONDS * attempt)
