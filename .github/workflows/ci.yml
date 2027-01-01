@@ -11,10 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -23,3 +23,81 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Telegram connector tests
         run: python3 -m unittest discover -s connectors/telegram -p 'test_*.py' -v
+
+  # Пробуждение merge-train (fah-manage-settings) после ci-прогона PR.
+  # Живой разрыв автономии (2027-01-01): merge-train в fah-manage-settings
+  # слушает workflow_run только СВОЕГО репозитория, а schedule */15 GitHub
+  # коалесцирует часами (наблюдались тики 21:29Z, 02:05Z). Завершение
+  # workflow ci в fah-connection до manage-репо не доходит — новый PR ждал
+  # бы тика часами, прежде чем train вообще замечал PR. После test+connector
+  # (same-repo, не форк) шлём repository_dispatch producer-complete в manage:
+  # train сразу переоценивает каналы. Payload — только advisory координаты;
+  # режим apply/dry-run manage решает сам по валидированному payload'у
+  # (merge_train.py), гейты merge смотрят на статусы ci. Отдельный job:
+  # запускается один раз после test при любом его исходе (always(): будить
+  # train полезно и после падения тестов). Форки пропускаем: их секреты
+  # недоступны, а head-репо не совпал.
+  #
+  # Безопасность: job НЕ чекаутит код PR — workflow ci.yml на pull_request
+  # исполняется из merge-ветки PR, поэтому скрипт wake берётся из
+  # доверенного main (отдельный checkout ref: main в .wake,
+  # persist-credentials: false; репо маленькое — полный checkout без
+  # sparse-checkout). App-токен скоупится только на manage-репо (имя из
+  # fah.config.yml repos.manage через --print-target либо
+  # vars.HARNESS_MANAGE_REPO) и только на contents: write (этого требует
+  # repository_dispatch). Все шаги fail-soft: сбой пробуждения не роняет CI
+  # (train разбудит schedule).
+  wake:
+    needs: [test]
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted wake script (main)
+        continue-on-error: true
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          path: .wake
+          persist-credentials: false
+
+      # Целевой manage-репо: vars.HARNESS_MANAGE_REPO (owner/name или роль),
+      # иначе роль manage из fah.config.yml (repos.manage). --print-target
+      # отдаёт repo=owner/name и name=bare для App-токена.
+      - name: Resolve manage repo (wake merge-train)
+        id: wake-manage
+        continue-on-error: true
+        env:
+          HARNESS_MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+        run: python3 .wake/scripts/wake_train.py --print-target >> "$GITHUB_OUTPUT"
+
+      # App-токен только на manage-репо и только contents: write. Пустой
+      # APP_ID/секрет или неразрешённый target → шаг мягко пропускается
+      # (continue-on-error / условие), wake-шаг сам пропустит dispatch.
+      - name: Wake token (dispatch to manage repo only)
+        id: wake-token
+        if: steps.wake-manage.outputs.name != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.wake-manage.outputs.name }}
+          # repository_dispatch требует Contents: write на целевом репо;
+          # других прав токену не нужно.
+          permission-contents: write
+
+      - name: Wake merge-train (producer-complete, fail-soft)
+        id: wake
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          WAKE_TOKEN: ${{ steps.wake-token.outputs.token }}
+          WAKE_REPOSITORY: ${{ github.repository }}
+          WAKE_PR: ${{ github.event.pull_request.number }}
+          WAKE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WAKE_WORKFLOW: ci
+          WAKE_RUN_ID: ${{ github.run_id }}
+          HARNESS_MANAGE_REPO: ${{ steps.wake-manage.outputs.repo }}
+        run: python3 .wake/scripts/wake_train.py
