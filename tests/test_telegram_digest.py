@@ -302,6 +302,96 @@ class StateFailSafeTest(unittest.TestCase):
             self.assertEqual(corrupt.read_bytes().strip(), b"{not json")
             self.assertEqual(json.loads(path.read_text())["version"], 1)
 
+    def test_large_int_state_is_quarantined_and_delivery_continues(self) -> None:
+        # Python 3.11+: int-литерал > 4300 цифр кидает сырой ValueError мимо
+        # JSONDecodeError: state должен карантиниться, а не блокировать доставку.
+        with digest_env():
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            raw = (
+                b'{"version":1,"window_started":1.0,"pending":[],"seen":{"x":'
+                + b"9" * 5000
+                + b"}}"
+            )
+            path.write_bytes(raw)
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            corrupt = path.with_name(path.name + ".corrupt")
+            self.assertEqual(corrupt.read_bytes().strip(), raw.strip())
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
+
+    def test_deeply_nested_state_is_quarantined_and_delivery_continues(self) -> None:
+        # Глубокая вложенность: json.loads кидает RecursionError мимо JSONDecodeError.
+        with digest_env():
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            depth = 100_000
+            raw = b'{"x":' + b"[" * depth + b"]" * depth + b"}"
+            path.write_bytes(raw)
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            corrupt = path.with_name(path.name + ".corrupt")
+            self.assertTrue(corrupt.exists())
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
+
+    def test_state_and_directory_permissions_are_private(self) -> None:
+        with digest_env():
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            path = state.state_path(CHAT_ID)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_symlink_state_is_refused_without_touching_victim(self) -> None:
+        with digest_env() as directory:
+            victim = directory / "victim.txt"
+            victim.write_text("secret-original", encoding="utf-8")
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            path.symlink_to(victim)
+            sender = FakeSender()
+            self.assertFalse(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(sender.calls, [])
+            self.assertEqual(victim.read_text(encoding="utf-8"), "secret-original")
+            self.assertFalse(path.with_name(path.name + ".corrupt").exists())
+            # После удаления подсаженного symlink нормальный state работает.
+            path.unlink()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertTrue(path.is_file() and not path.is_symlink())
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
+
+    def test_symlink_state_directory_is_refused(self) -> None:
+        with digest_env() as directory:
+            elsewhere = directory / "elsewhere"
+            elsewhere.mkdir()
+            victim = elsewhere / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            state.state_dir().symlink_to(elsewhere)
+            sender = FakeSender()
+            self.assertFalse(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(sender.calls, [])
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(list(elsewhere.iterdir()), [victim])
+
+    def test_huge_json_number_does_not_crash_consume(self) -> None:
+        # 400 цифр: json.loads проходит, но float(value) даёт OverflowError.
+        with digest_env():
+            path = state.state_path(CHAT_ID)
+            path.parent.mkdir(parents=True)
+            raw = (
+                b'{"version":1,"window_started":1.0,"pending":[],"seen":{"x":'
+                + b"9" * 400
+                + b"}}"
+            )
+            path.write_bytes(raw)
+            sender = FakeSender()
+            self.assertTrue(digest.consume(make_event("daily_digest"), sender=sender))
+            self.assertEqual(len(sender.calls), 1)
+            self.assertEqual(json.loads(path.read_text())["version"], 1)
+
     def test_state_is_bounded(self) -> None:
         with digest_env():
             sender = FakeSender([False] * 60)
